@@ -43,7 +43,7 @@ use crate::voicing::{CabSpeakersDsp, Insert};
 mod capture;
 mod device;
 
-pub use device::{DeviceBackend, DeviceError};
+pub use device::{output_wakes, wake_output, DeviceBackend, DeviceError};
 
 /// How many sounds can play at once: one Kira sub-track each.
 const CHANNELS: usize = 512;
