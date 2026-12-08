@@ -9,7 +9,9 @@
 //! given 4, 8, then 16 s before the next one. The new stream is kept
 //! whatever its sample rate: the voice switches to that rate and drops what
 //! was queued at the old one. While no device opens, the voice reports
-//! itself unusable and tries again every second.
+//! itself unusable and tries again every second. When the game says the
+//! system gave the sound back ([`wake_output`]), a stream still silent at
+//! the next check is reopened then, not after the backoff.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -24,6 +26,16 @@ const CHECK: Duration = Duration::from_millis(250);
 
 /// The wait before each try at opening a device again.
 const RETRY: Duration = Duration::from_secs(1);
+
+/// Times the game said the system gave the sound back.
+static WAKES: AtomicU64 = AtomicU64::new(0);
+
+/// The system gave the sound back (an interruption ended, the app came
+/// forward): a voice stream that is not playing by the next check is
+/// reopened. Safe from any thread.
+pub fn wake_output() {
+    WAKES.fetch_add(1, Ordering::Relaxed);
+}
 
 /// A stream that is playing, with what its callbacks report.
 struct Output {
@@ -66,6 +78,7 @@ pub(super) fn open(shared: Arc<Shared>) -> bool {
 
 fn run(shared: &Arc<Shared>, mut out: Output) {
     let mut stall = Stall::default();
+    let mut wakes = WAKES.load(Ordering::Relaxed);
     while !shared.quit.load(Ordering::Acquire) {
         std::thread::park_timeout(CHECK);
         let lost = out.lost.load(Ordering::Acquire);
@@ -76,6 +89,11 @@ fn run(shared: &Arc<Shared>, mut out: Output) {
         });
         if out.suspect.swap(false, Ordering::AcqRel) {
             stall.next(Event::Suspect);
+        }
+        let woken = WAKES.load(Ordering::Relaxed);
+        if woken != wakes {
+            wakes = woken;
+            stall.next(Event::Woken);
         }
         match verdict {
             Verdict::Keep if !lost => continue,
@@ -235,6 +253,8 @@ enum Event {
     /// The stream reported an error other than a lost device, an underrun
     /// or a reroute.
     Suspect,
+    /// The system gave the sound back: the next quiet check reopens.
+    Woken,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,6 +276,12 @@ impl Stall {
                 Verdict::Keep
             }
             Event::Suspect => {
+                self.suspect = true;
+                Verdict::Keep
+            }
+            Event::Woken => {
+                self.quiet_checks = 0;
+                self.stalls = 0;
                 self.suspect = true;
                 Verdict::Keep
             }
@@ -332,6 +358,9 @@ mod tests {
             ("a suspect stream after a reopen waits 16", s(0, 0, true, 1), check(0), Keep, s(0, 1, true, 1)),
             ("and reopens on the 16th", s(0, 15, true, 1), check(0), Reopen, s(0, 0, true, 2)),
             ("a new stream starts its count over", s(800, 5, true, 2), Event::Opened, Keep, s(0, 0, false, 2)),
+            ("the sound given back clears the backoff", s(9, 40, false, 3), Event::Woken, Keep, s(9, 0, true, 0)),
+            ("and a stream still silent reopens on the next check", s(9, 0, true, 0), check(9), Reopen, s(9, 0, true, 1)),
+            ("one the system restarted keeps playing", s(9, 0, true, 0), check(14), Keep, s(14, 0, false, 0)),
         ];
         for (name, start, event, verdict, end) in table {
             let mut stall = *start;
