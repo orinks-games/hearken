@@ -24,6 +24,12 @@
 //!
 //! The rules live in [`health`]; the stream's callback only counts itself.
 //!
+//! On a phone the system stops the stream for a call, an alarm or Siri, and
+//! restarts it afterwards only when it says the app should resume. The game
+//! calls [`wake_output`] when the system gives the sound back, and a stream
+//! still silent at the next check is reopened then, instead of after a
+//! backoff that grew while the sound was taken.
+//!
 //! The stream handling follows Kira 0.12's `CpalBackend` (MIT or Apache-2.0).
 
 mod health;
@@ -49,6 +55,21 @@ const RENDERER_RETURN_WAIT: Duration = Duration::from_millis(500);
 /// Stream errors held for the watcher, and the most it reads per check: a
 /// stream that reports errors in a loop must not hold the watcher.
 const ERROR_RING: usize = 64;
+
+/// Times the game said the system gave the sound back.
+static WAKES: AtomicU64 = AtomicU64::new(0);
+
+/// The system gave the sound back (an interruption ended, the app came
+/// forward): a stream that is not playing by the next check is reopened.
+/// Safe from any thread; a stream that is playing is left alone.
+pub fn wake_output() {
+    WAKES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// How many times [`wake_output`] has been called in this process.
+pub fn output_wakes() -> u64 {
+    WAKES.load(Ordering::Relaxed)
+}
 
 /// The default output device, re-opened whenever it changes or fails.
 pub struct DeviceBackend {
@@ -125,6 +146,7 @@ impl Backend for DeviceBackend {
             sample_rate: config.sample_rate,
             failed_opens: 0,
             health: Health::default(),
+            wakes: output_wakes(),
         };
         // The first open reports its error to the caller, as Kira's does, so
         // a machine with no working device starts silent with the notice.
@@ -175,6 +197,8 @@ struct Watcher {
     failed_opens: u32,
     /// Whether the running stream still plays.
     health: Health,
+    /// [`output_wakes`] as last seen.
+    wakes: u64,
 }
 
 impl Watcher {
@@ -215,6 +239,14 @@ impl Watcher {
             if reopen.is_some() {
                 self.close();
             }
+        }
+        // After this check's judgement, so the next interval decides: a
+        // stream the system restarts itself is calling back by then.
+        let wakes = output_wakes();
+        if wakes != self.wakes {
+            self.wakes = wakes;
+            log::info!("audio: the system gave the sound back");
+            self.health.next(Event::Woken);
         }
         match &self.output {
             Output::Idle(_) => self.reopen(),

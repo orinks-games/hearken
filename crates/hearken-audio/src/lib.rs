@@ -23,7 +23,9 @@ mod types;
 mod voicing;
 
 #[cfg(feature = "kira")]
-pub use self::kira::{DeviceBackend, DeviceError, GainCurve, KiraBackend, PanLaw};
+pub use self::kira::{
+    output_wakes, wake_output, DeviceBackend, DeviceError, GainCurve, KiraBackend, PanLaw,
+};
 pub use backend::{Backend, BackendError, Channel, Source};
 pub use clips::{
     discover_clips, discover_clips_from, game_dirs, ClipSource, Discovered, LayeredClips,
