@@ -81,6 +81,9 @@ fn run(shared: &Arc<Shared>, mut out: Output) {
     let mut wakes = WAKES.load(Ordering::Relaxed);
     while !shared.quit.load(Ordering::Acquire) {
         std::thread::park_timeout(CHECK);
+        if crate::output_suspended() {
+            continue;
+        }
         let lost = out.lost.load(Ordering::Acquire);
         // The callbacks first, then the errors: a suspect error is judged by
         // the next check, not cleared by callbacks that ran before it.
@@ -128,6 +131,9 @@ fn reopen(shared: &Arc<Shared>, announce: bool) -> Option<Output> {
             return None;
         }
         std::thread::sleep(RETRY);
+        if crate::output_suspended() {
+            continue;
+        }
         match build(shared) {
             Ok(out) => {
                 if failed {
@@ -185,6 +191,9 @@ fn build(shared: &Arc<Shared>) -> Result<Output, String> {
             for frame in data.chunks_mut(channels) {
                 let s = queue.as_mut().and_then(|q| q.pop_front()).unwrap_or(0.0) * volume;
                 frame.fill(s);
+            }
+            if crate::output_suspended() {
+                data.fill(0.0);
             }
         },
         move |err| match err.kind() {

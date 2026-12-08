@@ -373,6 +373,12 @@ impl Speech {
 
     fn speak_with_backend(backend: &mut dyn VoiceBackend, text: &str, interrupt: bool) -> bool {
         let features = backend.features();
+        if super::output_suspended() {
+            if features.supports_braille {
+                let _ = backend.braille(text);
+            }
+            return true;
+        }
         let result = if features.supports_speak && features.supports_braille {
             // Prism's output() for a braille-capable screen reader is speak()
             // then braille(), and it fails the whole call when the braille
