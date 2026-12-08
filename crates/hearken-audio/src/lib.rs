@@ -23,7 +23,8 @@ mod voicing;
 
 #[cfg(feature = "kira")]
 pub use self::kira::{
-    output_wakes, wake_output, DeviceBackend, DeviceError, GainCurve, KiraBackend, PanLaw,
+    output_wakes, set_output_suspended, wake_output, DeviceBackend, DeviceError, GainCurve,
+    KiraBackend, PanLaw,
 };
 pub use backend::{Backend, BackendError, Channel, Source};
 pub use clips::{

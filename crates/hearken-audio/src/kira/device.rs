@@ -58,6 +58,13 @@ const ERROR_RING: usize = 64;
 
 /// Times the game said the system gave the sound back.
 static WAKES: AtomicU64 = AtomicU64::new(0);
+static OUTPUT_SUSPENDED: AtomicBool = AtomicBool::new(false);
+
+/// Silence device output and hold off recovery while the system owns audio.
+/// The mixer still processes any callbacks the system delivers.
+pub fn set_output_suspended(suspended: bool) {
+    OUTPUT_SUSPENDED.store(suspended, Ordering::Release);
+}
 
 /// The system gave the sound back (an interruption ended, the app came
 /// forward): a stream that is not playing by the next check is reopened.
@@ -215,6 +222,9 @@ impl Watcher {
     }
 
     fn check(&mut self) {
+        if OUTPUT_SUSPENDED.load(Ordering::Acquire) {
+            return;
+        }
         if let Output::Returning(renderer_back) = &mut self.output {
             let Ok(renderer) = renderer_back.pop() else {
                 return;
@@ -329,9 +339,11 @@ impl Watcher {
                     if let Some(r) = renderer.get() {
                         r.on_start_processing();
                         r.process(data, channels);
-                    } else {
-                        data.fill(0.0);
+                        if !OUTPUT_SUSPENDED.load(Ordering::Acquire) {
+                            return;
+                        }
                     }
+                    data.fill(0.0);
                 }
             },
             move |error| {

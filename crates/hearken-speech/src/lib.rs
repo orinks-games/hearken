@@ -74,6 +74,20 @@ pub mod verbosity;
 #[cfg(target_os = "macos")]
 pub mod voiceover;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static OUTPUT_SUSPENDED: AtomicBool = AtomicBool::new(false);
+
+/// Suppress audible speech while the system owns audio. The caller can stop
+/// an existing utterance with [`SpeechSink::stop`].
+pub fn set_output_suspended(suspended: bool) {
+    OUTPUT_SUSPENDED.store(suspended, Ordering::Release);
+}
+
+fn output_suspended() -> bool {
+    OUTPUT_SUSPENDED.load(Ordering::Acquire)
+}
+
 pub use backend::{
     event_voice_choice, main_backend_options, narrator_running, pick_backend,
     pick_backend_explained, pick_backend_gated, pick_event_backend, preserve_backend_default_pitch,
