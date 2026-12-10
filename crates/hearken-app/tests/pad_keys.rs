@@ -113,8 +113,9 @@ fn the_right_stick_and_triggers_are_buttons_of_their_own() {
         [
             "button RightStickLeft",
             "button up RightStickLeft",
-            "button LeftTrigger",
-            "button up LeftTrigger"
+            // The left trigger is Backspace by default.
+            "down Backspace None",
+            "up Backspace"
         ]
     );
 }
@@ -314,13 +315,14 @@ fn the_controller_keys_list_goes_stick_by_stick_and_a_row_with_an_action_takes_n
             PadChord::plain(B::LeftStickRight),
             PadChord::plain(B::LeftStickDown),
             PadChord::plain(B::LeftStickLeft),
+            PadChord::plain(B::LeftTrigger),
             PadChord::plain(B::RightTrigger),
             PadChord::plain(B::X),
             PadChord::modified(B::LeftTrigger),
         ]
     );
     h.press(Key::Home);
-    for _ in 0..5 {
+    for _ in 0..6 {
         h.press(Key::Down);
     }
     h.clear();
@@ -331,4 +333,21 @@ fn the_controller_keys_list_goes_stick_by_stick_and_a_row_with_an_action_takes_n
     h.press(Key::Right);
     assert_eq!(h.spoken(), ["X button is used for Duck."]);
     assert!(h.app.ctx.settings.controller.keys.is_empty());
+}
+
+#[test]
+fn the_left_trigger_is_backspace_until_the_player_or_a_screen_moves_it() {
+    let keys = PadKeys::default();
+    let trigger = PadChord::plain(B::LeftTrigger);
+    assert_eq!(keys.key(trigger, &[]), Some(Key::Backspace));
+    // A screen's own key for the trigger comes first.
+    assert_eq!(keys.key(trigger, &[(trigger, Key::C)]), Some(Key::C));
+    let mut h = play();
+    h.app.ctx.pad_keys.set(trigger, None, PLAY_KEYS);
+    h.send(axis(Ax::TriggerLeft, 1.0));
+    h.send(axis(Ax::TriggerLeft, 0.0));
+    assert_eq!(
+        take_log(&mut h.app.ctx),
+        ["button LeftTrigger", "button up LeftTrigger"]
+    );
 }

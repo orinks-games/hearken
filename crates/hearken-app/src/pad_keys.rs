@@ -22,7 +22,8 @@ use crate::input::{ControllerButton, Key};
 /// A pad input and the key it presses.
 pub type PadKey = (PadChord, Key);
 
-/// The engine's defaults: the left stick is the arrow keys.
+/// The engine's defaults: the left stick is the arrow keys, and the left
+/// trigger is Backspace, the key games use to take back or go back a step.
 pub const ENGINE_PAD_KEYS: &[PadKey] = &[
     (PadChord::plain(ControllerButton::LeftStickUp), Key::Up),
     (PadChord::plain(ControllerButton::LeftStickDown), Key::Down),
@@ -30,6 +31,10 @@ pub const ENGINE_PAD_KEYS: &[PadKey] = &[
     (
         PadChord::plain(ControllerButton::LeftStickRight),
         Key::Right,
+    ),
+    (
+        PadChord::plain(ControllerButton::LeftTrigger),
+        Key::Backspace,
     ),
 ];
 
