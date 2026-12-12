@@ -183,6 +183,9 @@ fn run_game<G: Game>(game: G::Data, first: impl FnOnce() -> Box<dyn State<G>>) -
     if let (Some(config), false) = (G::discord(), sandboxed) {
         ctx.discord = crate::discord::Discord::start(&config, ctx.settings.discord.enabled);
     }
+    if let (Some(config), false) = (G::game_center(), sandboxed) {
+        ctx.game_center = crate::game_center::start(&config);
+    }
     // Connecting an account opens its page in the browser; an agent session
     // never opens one on the player's desktop.
     #[cfg(feature = "online")]

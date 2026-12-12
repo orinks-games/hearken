@@ -27,6 +27,7 @@ icon = "icon-ios.png"                     # when the Mac icon is an .icns
 orientations = ["portrait", "landscape"]  # the default; also upside-down, landscape-left, landscape-right
 min-ios = "15.0"                          # the default
 features = ["online"]                     # Cargo features for the phone, in place of the defaults
+game-center = true                        # verify the Game Center entitlement when signing
 ```
 
 The version is the package's, cut to three numbers (`1.2.0-beta.3` is
@@ -106,3 +107,25 @@ secrets, and run `hearken release --ios --upload`. A run that leaves out
 - The keyboard on screen comes up only for a text field. A hardware
   keyboard and a controller work as on a computer.
 - Saves and settings are in the app's own Application Support folder.
+
+## Game Center
+
+Games can use Apple Game Center (GameKit) on iPhone and iPad for player
+sign-in, achievements, leaderboards, and the native Game Center dashboard:
+
+1. Enable the **Game Center** capability on the bundle ID in Apple Developer
+   and configure achievements and leaderboards in App Store Connect.
+2. Add `"game-center"` to the iOS Cargo features (forwarding
+   `hearken/game-center`) and set `game-center = true` under
+   `[package.metadata.hearken.ios]` so signed builds verify that the
+   provisioning profile carries `com.apple.developer.game-center`.
+3. In a `hearken-app` game, return `Some(GameCenterConfig::new())` from
+   `Game::game_center()` and call `ctx.game_center` (`unlock_achievement`,
+   `report_achievements`, `submit_score`, `load_scores`, `show_dashboard`,
+   `take_events`). Games without `hearken-app` can depend on
+   `hearken-game-center` directly and call `GameCenter::native()` and
+   `poll()`.
+
+Off iOS, or without the `game-center` feature, the bridge stays dormant and
+every call is a safe no-op.
+

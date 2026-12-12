@@ -43,6 +43,8 @@ impl<G: Game> App<G> {
     pub fn step(&mut self, events: Vec<InputEvent>, dt: f64) {
         // The clock the held-key pulses run on; see `held_keys`.
         self.ctx.held.begin_frame(dt);
+        // Drain asynchronous Game Center callbacks and flush pending writes.
+        self.ctx.game_center.tick();
         // What the voices last said of themselves, before any screen asks
         // whether speech is playing.
         self.ctx.observe_voices();

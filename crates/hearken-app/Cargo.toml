@@ -28,6 +28,9 @@ online = ["dep:ureq", "dep:hearken-replay", "dep:hearken-rooms", "dep:sha2"]
 # ID: the real client over Discord's local pipe. Without it the hooks still
 # compile and nothing reaches Discord.
 discord = ["hearken-discord/ipc"]
+# Apple Game Center on iPhone and iPad (`ctx.game_center`, `Game::game_center`).
+# Without it (or off iOS) the hooks still compile and stay dormant.
+game-center = ["hearken-game-center/ios"]
 # A released game updating itself, for a game that names where its updates
 # are published in `Game::updates`: the check, the spoken screens and the
 # swap. HTTPS through ureq.
@@ -48,6 +51,8 @@ hearken-synth.workspace = true
 hearken-seal.workspace = true
 # Discord Rich Presence (`ctx.discord`); the pipe itself needs `discord`.
 hearken-discord.workspace = true
+# Apple Game Center (`ctx.game_center`); the iOS GameKit shim needs `game-center`.
+hearken-game-center.workspace = true
 log.workspace = true
 env_logger.workspace = true
 serde.workspace = true
