@@ -14,6 +14,7 @@ pub mod controller;
 pub mod ctx;
 pub mod discord;
 pub mod game;
+pub mod game_center;
 pub mod held_keys;
 pub mod input;
 pub mod language;
@@ -62,6 +63,7 @@ pub use controller::{ControllerManager, InputDevice};
 pub use ctx::{Ctx, CHANGES_CAP, PHASE_TARGET, SCREENS_TARGET, TRANSCRIPT_CAP, TRANSCRIPT_TARGET};
 pub use discord::{Discord, DiscordConfig, Presence};
 pub use game::Game;
+pub use game_center::{GameCenter, GameCenterConfig};
 pub use hearken_audio as audio;
 #[cfg(feature = "kira")]
 pub use hearken_audio::KiraBackend;

@@ -184,6 +184,14 @@ pub trait Game: Sized + 'static {
         None
     }
 
+    /// Apple Game Center on iPhone and iPad (`ctx.game_center`): sign-in,
+    /// achievements, leaderboards, and the native dashboard. `None` (the
+    /// default) keeps Game Center off. Needs Hearken's `game-center` feature
+    /// to reach GameKit on iOS.
+    fn game_center() -> Option<crate::game_center::GameCenterConfig> {
+        None
+    }
+
     /// Built-in translation catalogs compiled into the game: `(code, po text)`.
     /// Empty by default. Drop-in files under `lang/` still override these.
     /// See `docs/l10n.md`.

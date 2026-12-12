@@ -1188,6 +1188,7 @@ dependencies = [
  "flate2",
  "hearken-audio",
  "hearken-discord",
+ "hearken-game-center",
  "hearken-l10n",
  "hearken-replay",
  "hearken-report",
@@ -1265,6 +1266,16 @@ version = "0.1.0"
 dependencies = [
  "discord-rich-presence",
  "log",
+ "serde_json",
+]
+
+[[package]]
+name = "hearken-game-center"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "log",
+ "serde",
  "serde_json",
 ]
 

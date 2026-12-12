@@ -151,6 +151,10 @@ jobs:
         run: cargo test -p hearken-discord --features ipc --locked
       - name: Discord clippy
         run: cargo clippy -p hearken-app --features discord --all-targets --locked -- -D warnings
+      - name: Game Center tests
+        run: cargo test -p hearken-game-center --locked
+      - name: Game Center clippy
+        run: cargo clippy -p hearken-app --features game-center --all-targets --locked -- -D warnings
       # Online play is behind a feature no workspace crate turns on either.
       - name: Online tests
         if: runner.os == 'Linux'

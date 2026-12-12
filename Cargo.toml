@@ -36,6 +36,7 @@ hearken-voice = { path = "crates/hearken-voice" }
 hearken-replay = { path = "crates/hearken-replay" }
 hearken-rooms = { path = "crates/hearken-rooms" }
 hearken-discord = { path = "crates/hearken-discord" }
+hearken-game-center = { path = "crates/hearken-game-center", default-features = false }
 # The engine side turns on `http`; `hearken release` only signs.
 hearken-update = { path = "crates/hearken-update", default-features = false }
 # The engine side turns on `http`; a relay reads reports with the type alone.

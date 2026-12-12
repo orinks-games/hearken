@@ -22,6 +22,9 @@ agent-server = ["hearken-app/agent-server"]
 # Discord Rich Presence for a game that gives `Game::discord` its
 # application ID: the "Playing ..." status, through Discord's local pipe.
 discord = ["hearken-app/discord"]
+# Apple Game Center (GameKit) on iPhone and iPad: `ctx.game_center` and
+# `hearken::game_center`.
+game-center = ["hearken-app/game-center"]
 # Internet radio: `hearken::radio::Stream`.
 radio = ["dep:hearken-radio"]
 # HE-AAC for radio, through Fraunhofer's FDK AAC; read the README's licence notes first.

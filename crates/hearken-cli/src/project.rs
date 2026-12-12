@@ -24,6 +24,7 @@
 //! orientations = ["portrait", "landscape"]         # the default; also upside-down, landscape-left, landscape-right
 //! min-ios = "15.0"                                 # the default
 //! features = ["online"]                            # Cargo features for the phone, in place of the defaults
+//! game-center = true                               # verify the Game Center entitlement when signing
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -96,6 +97,9 @@ pub struct Ios {
     /// of the package's defaults. Unset: the defaults, without the agent
     /// server.
     pub features: Option<Vec<String>>,
+    /// `game-center`: require the `com.apple.developer.game-center`
+    /// entitlement on signed device builds.
+    pub game_center: bool,
 }
 
 impl Default for Ios {
@@ -107,6 +111,7 @@ impl Default for Ios {
             orientations: vec!["portrait".into(), "landscape".into()],
             min_ios: "15.0".into(),
             features: None,
+            game_center: false,
         }
     }
 }
@@ -264,6 +269,9 @@ impl Project {
         }
         if phone.get("features").is_some() {
             ios.features = Some(strings(&phone["features"]));
+        }
+        if let Some(gc) = phone["game-center"].as_bool() {
+            ios.game_center = gc;
         }
         let prepare = match hearken.get("prepare") {
             None => Vec::new(),

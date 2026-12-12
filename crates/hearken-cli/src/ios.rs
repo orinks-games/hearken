@@ -197,7 +197,13 @@ pub fn release(project: &Project, options: &Options) -> Result<PathBuf, String> 
         return Ok(app);
     }
 
-    sign(&app, identity.as_deref(), profile.as_deref(), &work)?;
+    sign(
+        &app,
+        identity.as_deref(),
+        profile.as_deref(),
+        project.ios.game_center,
+        &work,
+    )?;
     let ipa = dist.join(format!("{}-{}-ios.ipa", project.package, project.version));
     package_ipa(&app, &ipa, &work)?;
     println!(
@@ -558,6 +564,7 @@ fn sign(
     app: &Path,
     identity: Option<&str>,
     profile: Option<&Path>,
+    require_game_center: bool,
     work: &Path,
 ) -> Result<(), String> {
     let mut cmd = Command::new("codesign");
@@ -583,12 +590,28 @@ fn sign(
             .args(["-extract", "Entitlements", "xml1", "-o"])
             .arg(&entitlements)
             .arg(&decoded))?;
+        if require_game_center {
+            let xml = std::fs::read_to_string(&entitlements).unwrap_or_default();
+            if !has_game_center_entitlement(&xml) {
+                return Err(
+                    "The provisioning profile does not carry the com.apple.developer.game-center \
+                     entitlement, but [package.metadata.hearken.ios] has game-center = true. \
+                     Enable the Game Center capability on this bundle ID in Apple Developer and \
+                     regenerate the provisioning profile."
+                        .into(),
+                );
+            }
+        }
         cmd.arg("--entitlements").arg(&entitlements);
     }
     run(cmd.arg(app))?;
     run(Command::new("codesign")
         .args(["--verify", "--strict", "--deep"])
         .arg(app))
+}
+
+fn has_game_center_entitlement(xml: &str) -> bool {
+    xml.contains("<key>com.apple.developer.game-center</key>")
 }
 
 /// Zips the app as `Payload/<App>.app`.
@@ -682,5 +705,13 @@ mod tests {
         assert!(release(&project, &options)
             .unwrap_err()
             .contains("Simulator"));
+    }
+
+    #[test]
+    fn game_center_entitlement_check_finds_the_key() {
+        let with = "<dict><key>com.apple.developer.game-center</key><true/></dict>";
+        let without = "<dict><key>application-identifier</key><string>TEAM.id</string></dict>";
+        assert!(has_game_center_entitlement(with));
+        assert!(!has_game_center_entitlement(without));
     }
 }

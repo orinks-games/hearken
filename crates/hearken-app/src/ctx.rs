@@ -75,6 +75,9 @@ pub struct Ctx<G: Game> {
     /// The game's Discord status (see [`crate::discord`]). Dormant unless
     /// the game offers it and `run` started it.
     pub discord: crate::discord::Discord,
+    /// Apple Game Center on iPhone and iPad (see [`crate::game_center`]).
+    /// Dormant unless the game offers it and `run` started it on iOS.
+    pub game_center: crate::game_center::GameCenter,
     /// Which keys are down now, for a screen that polls instead of reacting
     /// to presses.
     pub held: HeldKeys,
@@ -204,6 +207,7 @@ impl<G: Game> Ctx<G> {
             speech,
             translator: Arc::new(Translator::english()),
             discord: crate::discord::Discord::dormant(),
+            game_center: crate::game_center::GameCenter::dormant(),
             settings,
             vault,
             paths,

@@ -1,0 +1,24 @@
+[package]
+name = "hearken-game-center"
+description = "Apple Game Center (GameKit) bridge for iPhone and iPad games: authentication, achievements, leaderboards, and the native dashboard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+build = "build.rs"
+
+[features]
+default = ["ios"]
+# Compiles the Objective-C GameKit shim and links GameKit.framework when
+# building for iOS. Off iOS, or without this feature, the bridge stays dormant.
+ios = []
+
+[dependencies]
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+cc = "1"
