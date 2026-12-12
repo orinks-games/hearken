@@ -91,6 +91,35 @@ static UIViewController *hk_gc_top_view_controller(void) {
             }
         }
     }
+    if (!keyWindow) {
+        id<UIApplicationDelegate> delegate = UIApplication.sharedApplication.delegate;
+        if ([delegate respondsToSelector:@selector(window)]) {
+            UIWindow *w = delegate.window;
+            if (w && !w.hidden && w.rootViewController) {
+                keyWindow = w;
+            }
+        }
+    }
+    if (!keyWindow) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        NSArray<UIWindow *> *legacyWindows = UIApplication.sharedApplication.windows;
+#pragma clang diagnostic pop
+        for (UIWindow *w in legacyWindows) {
+            if (w.isKeyWindow && w.rootViewController) {
+                keyWindow = w;
+                break;
+            }
+        }
+        if (!keyWindow) {
+            for (UIWindow *w in legacyWindows) {
+                if (!w.hidden && w.rootViewController) {
+                    keyWindow = w;
+                    break;
+                }
+            }
+        }
+    }
     UIViewController *top = keyWindow.rootViewController;
     while (top.presentedViewController && !top.presentedViewController.isBeingDismissed) {
         top = top.presentedViewController;
