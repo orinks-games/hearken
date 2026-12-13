@@ -171,10 +171,14 @@ pub fn build(archive: &Path) -> io::Result<Index> {
     let mut entries = Vec::with_capacity(zip.len());
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(io::Error::other)?;
-        let path = entry.name().to_string();
+        let path = entry.name().map_err(io::Error::other)?.into_owned();
         let header = entry.header_start();
-        let data = entry.data_start();
-        let end = data + entry.compressed_size();
+        let data = entry
+            .data_start()
+            .ok_or_else(|| io::Error::other("missing file offset in zip"))?;
+        let end = data
+            .checked_add(entry.compressed_size())
+            .ok_or_else(|| io::Error::other("file range overflows in zip"))?;
         let (size, sha256) = hash_reader(&mut entry)?;
         entries.push(IndexEntry {
             path,
