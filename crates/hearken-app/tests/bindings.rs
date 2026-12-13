@@ -760,6 +760,28 @@ fn moving_a_gesture_frees_the_old_one_refuses_taken_and_reserved_and_round_trips
     assert_eq!(loaded.gesture_action_for(Gesture::HOLD_DOWN), Some(T::Duck));
     assert_eq!(loaded.gesture_action_for(Gesture::FLICK_UP), Some(T::Horn));
 
+    // Hold-only controls refuse non-hold gestures (both on rebind and on load).
+    assert_eq!(
+        b.set_gesture(T::Duck, Gesture::TAP),
+        Rebind::Reserved("this control needs a hold gesture")
+    );
+    assert_eq!(
+        b.set_gesture(T::Duck, Gesture::FLICK_LEFT),
+        Rebind::Reserved("this control needs a hold gesture")
+    );
+    let mut bad_hold = SavedBindings::default();
+    bad_hold.touch.insert("duck".to_string(), "tap".to_string());
+    let loaded_hold = KeyBindings::<T>::from_saved(&bad_hold);
+    assert_eq!(
+        loaded_hold.gesture_action_for(Gesture::HOLD_DOWN),
+        Some(T::Duck)
+    );
+    assert_eq!(
+        b.set_gesture(T::Duck, Gesture::TOUCH_AND_HOLD),
+        Rebind::Done
+    );
+    assert_eq!(b.set_gesture(T::Duck, Gesture::HOLD_DOWN), Rebind::Done);
+
     // Back to default clears the override.
     assert_eq!(b.set_gesture(T::Jump, Gesture::DOUBLE_TAP), Rebind::Done);
     assert!(b.is_default());

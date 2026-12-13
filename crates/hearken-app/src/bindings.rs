@@ -370,7 +370,8 @@ impl<A: Action> KeyBindings<A> {
         for (id, value) in &saved.touch {
             if let (Some(action), Some(gesture)) = (from_id::<A>(id), Gesture::parse(value)) {
                 let reserved = gesture_reason::<A>(gesture).is_some();
-                if !action.default_gestures().is_empty() && !reserved {
+                let valid = !needs_hold(action) || gesture.is_hold();
+                if !action.default_gestures().is_empty() && !reserved && valid {
                     out.touch.insert(action, gesture);
                 }
             }
@@ -631,6 +632,9 @@ impl<A: Action> KeyBindings<A> {
         if let Some(reason) = gesture_reason::<A>(gesture) {
             return Rebind::Reserved(reason);
         }
+        if needs_hold(action) && !gesture.is_hold() {
+            return Rebind::Reserved("this control needs a hold gesture");
+        }
         if self.gestures(action).contains(&gesture) {
             return Rebind::Unchanged;
         }
@@ -666,4 +670,9 @@ impl<A: Action> KeyBindings<A> {
 
 fn from_id<A: Action>(id: &str) -> Option<A> {
     A::all().iter().copied().find(|action| action.id() == id)
+}
+
+fn needs_hold<A: Action>(action: A) -> bool {
+    let defaults = action.default_gestures();
+    !defaults.is_empty() && defaults.iter().all(|gesture| gesture.is_hold())
 }
