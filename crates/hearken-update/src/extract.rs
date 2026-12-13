@@ -411,12 +411,12 @@ fn extract_zip(archive: &Path, writer: &mut Writer, assembly: Option<&Assembly>)
     }
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(io::Error::other)?;
-        let name = entry.name().to_string();
+        let name = entry.name().map_err(io::Error::other)?.into_owned();
         let expected = assembly.map(|a| &a.entries[i]);
         if let Some(expected) = expected {
             let placed = expected.path == name
                 && expected.header == entry.header_start()
-                && expected.data == entry.data_start()
+                && Some(expected.data) == entry.data_start()
                 && expected.data.checked_add(entry.compressed_size()) == Some(expected.end);
             if !placed {
                 return Err(refuse(format!("{name} is not where its index says")));

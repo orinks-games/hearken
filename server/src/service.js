@@ -19,6 +19,8 @@
 import { BUILD_OFFSET, buildOf, MAX_RUN_BYTES, RulesError, sha256Hex } from "./rules.js";
 import { Refusal, refuse } from "./refusal.js";
 import { roomRoutes } from "./rooms.js";
+import { zoneRoutes } from "./zones.js";
+import { memoryPresence } from "./lobby.js";
 import { saveRoutes } from "./saves.js";
 
 export const KIND_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -113,6 +115,8 @@ function isSeed(seed) {
  *   id, `player` the account. Move the guest's scores here.
  * @param {object} [options.rooms]  Where rooms and their events live (see
  *   `memoryRooms`). Without it the rooms routes answer 404.
+ * @param {object} [options.world] A shared map built with `createWorld`.
+ *   Leave it out to keep the existing routes and storage unchanged.
  * @param {object} [options.saves]  Synced files: `{ store, files, guests?,
  *   onSave? }` (see `saveRoutes` in saves.js). Without it the saves routes
  *   answer 404.
@@ -174,6 +178,7 @@ export function createService(options) {
     ...options.limits,
   };
   for (const kind of Object.keys(handlers)) {
+    if (options.world && kind === "zones") throw new Error('The world uses the "zones" route');
     if (!KIND_PATTERN.test(kind)) throw new Error(`"${kind}" cannot name a kind of run`);
     const handler = handlers[kind];
     if (handler.seats) {
@@ -192,8 +197,13 @@ export function createService(options) {
     }
   }
   const base = basePath.replace(/\/+$/, "");
+  const presence = options.presence ?? (roomStore ? memoryPresence() : null);
+  const zones = options.world
+    ? zoneRoutes({ world: options.world, rooms: roomStore, accounts, limiter,
+        presence, handleKey, bearer, readJson, now, json, error, limits: options.limits })
+    : null;
   const rooms = roomStore
-    ? roomRoutes({ rooms: roomStore, accounts, limiter, rules, handlers, log, bearer, readJson, now, screen, report, standing, handleKey, limits: options.limits, presence: options.presence, lobbyLimits: options.lobbyLimits })
+    ? roomRoutes({ rooms: roomStore, accounts, limiter, rules, handlers, log, bearer, readJson, now, screen, report, standing, handleKey, limits: options.limits, presence, lobbyLimits: options.lobbyLimits })
     : null;
   const savesRoute = saves
     ? saveRoutes({ saves, accounts, limiter, bearer, readBody, json, error, log, now, limits: options.limits })
@@ -383,6 +393,7 @@ export function createService(options) {
     const parts = path.split("/").filter(Boolean);
     const method = request.method.toUpperCase();
     if (rooms && parts[0] === "rooms") return rooms(request, method, parts, url);
+    if (zones && parts[0] === "zones") return zones(request, method, parts);
     if (parts[0] === "saves") return savesRoute ? savesRoute(request, method, parts) : error(404, "not-found");
     if (method === "POST" && parts.length === 1 && parts[0] === "runs") return submit(request, url);
     if (method === "POST" && parts.length === 1 && parts[0] === "start") return begin(request, url);

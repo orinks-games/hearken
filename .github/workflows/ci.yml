@@ -208,6 +208,8 @@ jobs:
         env:
           HEARKEN_REQUIRE_WASM: "1"
         run: npm test
+      - name: Two clients in a shared zone
+        run: node server/test/zone-wire.js
 
   # hearken-voice: local-tts and ONNX Runtime build, Kokoro speaks a line
   # that hearken-audio decodes, the Voice service's tests pass, and a whole

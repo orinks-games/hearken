@@ -1,5 +1,5 @@
 //! Online play between players for Hearken games: rooms with seats, turns
-//! the server orders and verifies, chat, and presence.
+//! the server orders and verifies, chat, presence, and persistent worlds.
 //!
 //! A game creates or joins a [`Room`] through [`Rooms`], waits for its
 //! seats to fill, and plays: each player's turn goes to the server, which
@@ -9,6 +9,8 @@
 //! server replays the whole match with the game's published rules module
 //! and hands the outcome to the game's handler, exactly as it verifies a
 //! solo run. Chat lines ride in the same log.
+//! For shared worlds, a game enters through [`Rooms::zone_enter`] and reads
+//! authoritative movement and nearby players through [`Rooms::zone_snapshot`].
 //!
 //! Nothing here blocks the game loop: requests run on worker threads and
 //! answer through tickets; `Rooms::update` polls watched rooms. Nothing
@@ -25,6 +27,7 @@ mod matches;
 pub mod protocol;
 pub mod transport;
 
+pub use client::zones;
 pub use client::{
     Answer, Connection, Notice, Room, Rooms, RoomsConfig, Ticket, HISTORY_LINES, MAX_IN_FLIGHT,
     POLL_ACTIVE, POLL_QUIET, PULSE_EVERY, PULSE_FAST, QUIET_AFTER,
@@ -39,6 +42,7 @@ pub use protocol::{
     valid_handle, Event, EventKind, Member, Mute, MuteMode, Phase, RoomId, RoomInfo, Seats,
 };
 pub use transport::{Reply, Transport};
+pub use zones::{ZoneAnswer, ZoneDirection, ZoneError, ZonePlayer, ZoneSnapshot};
 
 /// The longest chat line, in characters.
 pub const MAX_CHAT_CHARS: usize = 200;
