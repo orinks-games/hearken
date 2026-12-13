@@ -396,6 +396,9 @@ memory for tests.
 
 ## Play between players
 
+For a shared map with movement, nearby players and saved positions, see
+[Shared zones](zones.md). A game can offer both zones and turn-based rooms.
+
 A match between players is one run with a seat on each input, ordered by
 the server. Nothing new is trusted: the server replays the match with the
 game's published rules module exactly as it replays a solo run, and only

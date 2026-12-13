@@ -10,6 +10,8 @@ export {
   MAX_RUN_BYTES,
 } from "./rules.js";
 export { createService, refuse, Refusal, KIND_PATTERN } from "./service.js";
+export { createWorld } from "./zones.js";
+export { memoryPositions, sqlitePositions } from "./positions.js";
 export {
   memoryRooms,
   transition,

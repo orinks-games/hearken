@@ -19,6 +19,8 @@ export default { fetch: (request) => service.fetch(request) };
 
 - `src/rules.js`: loading and calling a rules module.
 - `src/service.js`: the HTTP protocol, as one `fetch` function.
+- `src/zones.js` and `src/positions.js` run [shared maps](../docs/zones.md)
+  with nearby players, movement and saved positions.
 - `src/rooms.js`: play between players: rooms with seats, server-ordered
   turns replayed through `hearken_play`, chat with channels, direct rooms,
   history, mutes, blocks and reports, and the in-memory store.
