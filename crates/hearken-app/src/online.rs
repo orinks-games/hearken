@@ -153,7 +153,10 @@ impl Transport for HttpTransport {
         let response = match sent {
             Ok(response) => response,
             Err(ureq::Error::Status(_, response)) => response,
-            Err(e) => return Err(e.kind().to_string()),
+            Err(e) => {
+                log::warn!("online: POST failed ({}): {e}", e.kind());
+                return Err(e.kind().to_string());
+            }
         };
         Ok(read_reply(response))
     }
@@ -165,7 +168,10 @@ impl Transport for HttpTransport {
         }
         match request.call() {
             Ok(response) | Err(ureq::Error::Status(_, response)) => Ok(read_reply(response)),
-            Err(e) => Err(e.kind().to_string()),
+            Err(e) => {
+                log::warn!("online: GET failed ({}): {e}", e.kind());
+                Err(e.kind().to_string())
+            }
         }
     }
 }

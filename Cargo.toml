@@ -57,7 +57,10 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_Media
 objc2 = "0.6"
 objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["std", "AudioConverter", "AudioFormat", "objc2-core-audio-types"] }
 objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
-ureq = { version = "2.12", default-features = false, features = ["tls", "native-certs"] }
+# Bundled Mozilla roots (webpki-roots): ureq 2.12's native-certs uses
+# rustls-native-certs 0.7, which falls through to openssl-probe on iOS and
+# Android and loads zero root certificates.
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 # The operating system's own certificate check for the radio, as a browser
 # does: Windows and macOS fetch an intermediate a station's server leaves out.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
