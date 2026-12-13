@@ -31,6 +31,18 @@ fn staged(root: &Path) -> (PathBuf, PathBuf, Install, PathBuf) {
     let new = staging.join("unpacked\\g");
     fs::create_dir_all(&new).unwrap();
     fs::write(new.join("data.txt"), b"new").unwrap();
+    // Reproduce an archive entry with a preserved timestamp. Both versions
+    // are three bytes long, so a metadata-only copy would skip this change.
+    let modified = fs::metadata(game.join("data.txt"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(new.join("data.txt"))
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
     fs::write(new.join("sounds.pak"), b"new sounds").unwrap();
     fs::copy(quick_program(), new.join("my-game.exe")).unwrap();
     let install = Install::Folder {
