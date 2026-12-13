@@ -100,6 +100,10 @@ impl State<MyGame> for Round {
   two-finger tap always stops speech and cannot be bound.
 - A gesture bound to nothing reaches `handle_input` as
   `InputEvent::Gesture { gesture, repeat }`; `event.as_gesture()` reads it.
+- On a phone, tablet, or touch screen, Settings under Controls offers
+  Touch gestures (`BindingsScreen::new(BindingDevice::Touch)`) so the player
+  can rebind any action with default gestures. A game can keep extra
+  gestures for itself with `Action::reserved_gesture`.
 - When the app leaves the foreground a `TouchMode::Play` screen is sent
   Escape, so a game that pauses on Escape pauses. Override
   `State::app_paused` and `State::app_resumed` to do something else.

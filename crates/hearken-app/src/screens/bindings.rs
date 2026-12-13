@@ -19,12 +19,14 @@ use crate::input::{ControllerButton, InputEvent, Key, Mods};
 use crate::menu::{menu_input, Label, Menu, MenuCore, MenuItem};
 use crate::sound::UiSound;
 use crate::text::sentence_start;
+use crate::touch::{Gesture, TouchMode};
 
 /// Which set of bindings a [`BindingsScreen`] moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindingDevice {
     Keyboard,
     Controller,
+    Touch,
 }
 
 pub struct BindingsScreen<G: Game> {
@@ -45,6 +47,10 @@ impl<G: Game> BindingsScreen<G> {
                 "Controller buttons",
                 "Up and Down pick a control, Enter then a button press moves it, Escape goes back.",
             ),
+            BindingDevice::Touch => (
+                "Touch gestures",
+                "Up and Down pick a control, Enter then a gesture moves it, Escape goes back.",
+            ),
         };
         BindingsScreen {
             menu: MenuCore::new(title).with_intro_help(help),
@@ -62,6 +68,7 @@ impl<G: Game> BindingsScreen<G> {
         match self.device {
             BindingDevice::Keyboard => ctx.bindings.spoken(action),
             BindingDevice::Controller => ctx.bindings.pad_spoken(action),
+            BindingDevice::Touch => ctx.bindings.gesture_spoken(action),
         }
     }
 
@@ -77,6 +84,10 @@ impl<G: Game> BindingsScreen<G> {
                  layer. Press {current} to keep it.",
                 action.label()
             ),
+            BindingDevice::Touch => format!(
+                "Make the new gesture for {}. A two-finger flick down keeps {current}.",
+                action.label()
+            ),
         }
     }
 
@@ -85,6 +96,9 @@ impl<G: Game> BindingsScreen<G> {
         match self.device {
             BindingDevice::Keyboard => format!("Press another, or keep {current} with Escape."),
             BindingDevice::Controller => format!("Press another, or press {current} to keep it."),
+            BindingDevice::Touch => {
+                format!("Make another, or keep {current} with a two-finger flick down.")
+            }
         }
     }
 
@@ -166,6 +180,11 @@ impl<G: Game> BindingsScreen<G> {
         self.finish(ctx, action, result, &chord.spoken());
     }
 
+    fn capture_gesture(&mut self, ctx: &mut Ctx<G>, action: G::Action, gesture: Gesture) {
+        let result = ctx.bindings.set_gesture(action, gesture);
+        self.finish(ctx, action, result, &gesture.spoken());
+    }
+
     fn reset_all(&mut self, ctx: &mut Ctx<G>) {
         let line = match self.device {
             BindingDevice::Keyboard => {
@@ -175,6 +194,10 @@ impl<G: Game> BindingsScreen<G> {
             BindingDevice::Controller => {
                 ctx.bindings.reset_pad();
                 "Every controller button is back to its default."
+            }
+            BindingDevice::Touch => {
+                ctx.bindings.reset_gestures();
+                "Every touch gesture is back to its default."
             }
         };
         ctx.save_bindings();
@@ -208,6 +231,9 @@ impl<G: Game> Menu for BindingsScreen<G> {
                 "Enter, then press the button you want for this control, with the right bumper \
                  held for the second layer."
             }
+            BindingDevice::Touch => {
+                "Enter, then make the gesture you want for this control. Escape keeps the one it has."
+            }
         };
         let mut items: Vec<MenuItem<Self, G>> = <G::Action as Action>::all()
             .iter()
@@ -215,6 +241,7 @@ impl<G: Game> Menu for BindingsScreen<G> {
             .filter(|action| match device {
                 BindingDevice::Keyboard => !action.default_keys().is_empty(),
                 BindingDevice::Controller => !action.default_pad().is_empty(),
+                BindingDevice::Touch => !action.default_gestures().is_empty(),
             })
             .map(|action| {
                 // The label is read live, so a row names its new key the
@@ -233,6 +260,7 @@ impl<G: Game> Menu for BindingsScreen<G> {
                 match device {
                     BindingDevice::Keyboard => "Reset every keyboard shortcut",
                     BindingDevice::Controller => "Reset every controller button",
+                    BindingDevice::Touch => "Reset every touch gesture",
                 },
                 |s: &mut Self, ctx: &mut Ctx<G>| s.reset_all(ctx),
             )
@@ -244,8 +272,16 @@ impl<G: Game> Menu for BindingsScreen<G> {
         items
     }
 
+    fn touch_mode(&self) -> TouchMode {
+        if self.device == BindingDevice::Touch && self.capturing.is_some() {
+            TouchMode::Capture
+        } else {
+            TouchMode::Menu
+        }
+    }
+
     fn takes_text(&self) -> bool {
-        self.capturing.is_some()
+        self.capturing.is_some() && self.device != BindingDevice::Touch
     }
 
     fn handle_input(&mut self, ctx: &mut Ctx<G>, event: &InputEvent) {
@@ -273,6 +309,9 @@ impl<G: Game> Menu for BindingsScreen<G> {
             }
             (BindingDevice::Controller, InputEvent::ControllerButtonDown { button, .. }) => {
                 self.capture_button(ctx, action, *button)
+            }
+            (BindingDevice::Touch, InputEvent::Gesture { gesture, .. }) => {
+                self.capture_gesture(ctx, action, *gesture)
             }
             // A button on the keyboard screen, or a key on the controller
             // screen, is not a choice.

@@ -259,6 +259,11 @@ pub enum TouchMode {
     /// Play: every gesture reaches the screen as itself, and
     /// `Ctx::action_for` names the game's action for it.
     Play,
+    /// Listening for a new touch binding: every gesture except the
+    /// two-finger tap and the system gestures (two-finger flick down and
+    /// up) reaches the screen as itself, with no menu keys and no
+    /// hold-to-flick rewrite.
+    Capture,
 }
 
 /// The key a gesture presses on a screen in [`TouchMode::Menu`]: flick

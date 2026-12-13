@@ -713,3 +713,165 @@ fn a_two_finger_flick_down_while_listening_keeps_the_key() {
     h.gesture(Gesture::TWO_FINGER_FLICK_DOWN);
     assert_eq!(h.spoken(), ["Kept Space."]);
 }
+
+#[test]
+fn moving_a_gesture_frees_the_old_one_refuses_taken_and_reserved_and_round_trips() {
+    use hearken_app::Gesture;
+    let mut b = KeyBindings::<T>::default();
+    assert_eq!(
+        b.set_gesture(T::Jump, Gesture::FLICK_UP),
+        Rebind::Taken(T::Horn)
+    );
+    assert_eq!(
+        b.set_gesture(T::Jump, Gesture::TWO_FINGER_TAP),
+        Rebind::Reserved("a two-finger tap stops speech")
+    );
+    assert_eq!(
+        b.set_gesture(T::Jump, Gesture::TWO_FINGER_FLICK_DOWN),
+        Rebind::Reserved("a two-finger flick down pauses and goes back")
+    );
+    assert_eq!(
+        b.set_gesture(T::Jump, Gesture::TWO_FINGER_FLICK_UP),
+        Rebind::Reserved("a two-finger flick up reads help")
+    );
+    // A hold can be bound even when another action owns its flick.
+    assert_eq!(b.set_gesture(T::Jump, Gesture::HOLD_UP), Rebind::Done);
+    assert_eq!(b.gesture_action_for(Gesture::HOLD_UP), Some(T::Jump));
+    assert_eq!(b.gesture_action_for(Gesture::FLICK_UP), Some(T::Horn));
+    assert_eq!(b.gesture_action_for(Gesture::DOUBLE_TAP), None);
+    assert_eq!(b.set_gesture(T::Jump, Gesture::HOLD_UP), Rebind::Unchanged);
+    assert_eq!(b.gesture_override(T::Jump), Some(Gesture::HOLD_UP));
+    assert_eq!(
+        b.moved_gestures().collect::<Vec<_>>(),
+        [(T::Jump, Gesture::HOLD_UP)]
+    );
+
+    let mut saved = SavedBindings::default();
+    b.store(&mut saved);
+    assert_eq!(saved.touch.get("jump").map(String::as_str), Some("hold_up"));
+    saved
+        .touch
+        .insert("duck".to_string(), "2_flick_down".to_string());
+    saved
+        .touch
+        .insert("horn".to_string(), "nonsense".to_string());
+    let loaded = KeyBindings::<T>::from_saved(&saved);
+    assert_eq!(loaded.gesture_action_for(Gesture::HOLD_UP), Some(T::Jump));
+    assert_eq!(loaded.gesture_action_for(Gesture::HOLD_DOWN), Some(T::Duck));
+    assert_eq!(loaded.gesture_action_for(Gesture::FLICK_UP), Some(T::Horn));
+
+    // Back to default clears the override.
+    assert_eq!(b.set_gesture(T::Jump, Gesture::DOUBLE_TAP), Rebind::Done);
+    assert!(b.is_default());
+}
+
+#[test]
+fn the_touch_screen_lists_rebinds_saves_and_resets_gestures() {
+    use hearken_app::Gesture;
+    let mut h = shortcuts(BindingDevice::Touch);
+    h.app.ctx.set_uses_touch(true);
+    assert_eq!(h.spoken(), ["Touch gestures.", "Jump: double tap. 1 of 5."]);
+    assert_eq!(
+        h.app.top_lines(),
+        [
+            "Touch gestures",
+            "> Jump: double tap",
+            "  Duck: swipe down and hold",
+            "  Open the map: three-finger tap",
+            "  Horn: flick up",
+            "  Reset every touch gesture",
+        ]
+    );
+
+    // Double tap starts capture; two-finger flick up repeats the prompt.
+    h.clear();
+    h.gesture(Gesture::DOUBLE_TAP);
+    assert_eq!(
+        h.spoken(),
+        ["Make the new gesture for Jump. A two-finger flick down keeps double tap."]
+    );
+
+    h.clear();
+    h.gesture(Gesture::TWO_FINGER_FLICK_UP);
+    assert_eq!(
+        h.spoken(),
+        ["Make the new gesture for Jump. A two-finger flick down keeps double tap."]
+    );
+
+    // A taken gesture is refused and listening continues.
+    h.clear();
+    h.gesture(Gesture::FLICK_UP);
+    assert_eq!(
+        h.spoken(),
+        ["Flick up is already used for Horn. Make another, or keep double tap with a two-finger flick down."]
+    );
+
+    // A swipe and hold is captured as itself (not rewritten to its flick),
+    // and leftover repeats before lift do not move the menu cursor.
+    h.clear();
+    h.gesture(Gesture::HOLD_RIGHT);
+    assert_eq!(h.spoken(), ["Jump is now swipe right and hold."]);
+    let saved = std::fs::read_to_string(h.app.ctx.paths.settings_file()).unwrap();
+    assert!(saved.contains("\"jump\": \"hold_right\""), "saved: {saved}");
+
+    h.clear();
+    h.send(InputEvent::Gesture {
+        gesture: Gesture::HOLD_RIGHT,
+        repeat: true,
+    });
+    assert!(
+        h.spoken().is_empty(),
+        "leftover hold repeat must not move the menu: {:?}",
+        h.spoken()
+    );
+    h.lift(Gesture::HOLD_RIGHT);
+
+    // Menu navigation works again; two-finger flick down keeps a gesture.
+    h.clear();
+    h.gesture(Gesture::FLICK_RIGHT);
+    assert_eq!(h.spoken(), ["Duck: swipe down and hold. 2 of 5."]);
+    h.gesture(Gesture::DOUBLE_TAP);
+    h.clear();
+    h.gesture(Gesture::TWO_FINGER_FLICK_DOWN);
+    assert_eq!(h.spoken(), ["Kept swipe down and hold."]);
+    assert_eq!(h.app.top_name(), "bindings");
+
+    // Reset puts every touch gesture back and saves.
+    h.gesture(Gesture::THREE_FINGER_FLICK_DOWN);
+    h.clear();
+    h.gesture(Gesture::DOUBLE_TAP);
+    assert_eq!(h.spoken(), ["Every touch gesture is back to its default."]);
+    assert!(h.app.ctx.bindings.is_default());
+    let saved = std::fs::read_to_string(h.app.ctx.paths.settings_file()).unwrap();
+    assert!(!saved.contains("\"jump\""), "saved: {saved}");
+}
+
+#[test]
+fn settings_offers_touch_gestures_when_using_touch() {
+    use hearken_app::screens::SettingsScreen;
+    use hearken_app::Gesture;
+
+    let mut h = Headless::new(TestData::default(), Probe::new("root"));
+    h.app.ctx.set_uses_touch(true);
+    h.app.ctx.push(SettingsScreen::<TestGame>::new());
+    h.frame(0.0);
+    assert!(
+        h.app
+            .top_lines()
+            .iter()
+            .any(|l| l.contains("Touch gestures")),
+        "{:?}",
+        h.app.top_lines()
+    );
+    while !h
+        .spoken()
+        .last()
+        .is_some_and(|l| l.starts_with("Touch gestures."))
+    {
+        h.clear();
+        h.gesture(Gesture::FLICK_RIGHT);
+    }
+    h.clear();
+    h.gesture(Gesture::DOUBLE_TAP);
+    assert_eq!(h.spoken(), ["Touch gestures.", "Jump: double tap. 1 of 5."]);
+}

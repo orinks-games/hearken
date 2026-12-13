@@ -306,11 +306,16 @@ impl<G: Game> App<G> {
             .states
             .last()
             .map_or(TouchMode::Menu, |top| top.touch_mode());
+        // A hold that began in play or gesture capture does not turn into
+        // menu navigation if the screen returns to menu mode before lift.
+        if mode == TouchMode::Menu && repeat && self.ctx.touch.held == Some(gesture) {
+            return;
+        }
         let bound = self.ctx.bindings.gesture_action_for(gesture).is_some();
         let key = match mode {
             TouchMode::Menu => menu_key(gesture),
             TouchMode::Play if bound => None,
-            TouchMode::Play => system_key(gesture),
+            TouchMode::Play | TouchMode::Capture => system_key(gesture),
         };
         if let Some(key) = key {
             // A hold repeats a move, never a choice, a way back or help:
