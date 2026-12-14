@@ -48,7 +48,13 @@ fn ios_touch_area_yields_to_text_entry_and_the_software_keyboard() {
         assert!(body.contains(update));
         assert!(body.contains("[self updateDirectTouch]"));
     }
-    assert!(bridge.contains("_textEntryActive = active;\n    [self updateDirectTouch]"));
+    assert!(bridge
+        .lines()
+        .zip(bridge.lines().skip(1))
+        .any(|(line, next)| {
+            line.trim() == "_textEntryActive = active;"
+                && next.trim() == "[self updateDirectTouch];"
+        }));
 }
 
 #[test]
