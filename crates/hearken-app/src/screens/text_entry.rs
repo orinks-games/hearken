@@ -15,6 +15,7 @@
 use crate::ctx::Ctx;
 use crate::game::Game;
 use crate::input::{InputEvent, Key};
+use crate::shell::NativeTextField;
 use crate::sound::UiSound;
 use crate::state::State;
 use crate::text::{end_sentence, spoken_char};
@@ -25,6 +26,8 @@ pub const MAX_LEN: usize = 24;
 /// How the field works, spoken on arrival and on F1.
 pub const INSTRUCTIONS: &str = "Type, then press Enter. Left and Right review what you have \
      typed, Home and End jump to the start or end, and Up reads it all. Escape cancels.";
+const NATIVE_INSTRUCTIONS: &str =
+    "Use the text editing rotor to move the cursor. Return confirms. A two-finger scrub cancels.";
 
 /// What the screen does with the text on Enter. The screen stays open
 /// unless this closes it, so a game can refuse a text and say why.
@@ -179,6 +182,37 @@ impl<G: Game> TextEntryScreen<G> {
         }
     }
 
+    fn instructions_for(&self, ctx: &Ctx<G>, instructions: &str) -> String {
+        if cfg!(target_os = "ios") && crate::platform::touch_screen_reader() && self.is_editable() {
+            if self.has_ready_lines() {
+                format!("{NATIVE_INSTRUCTIONS} In an empty field, choose a ready line in the Actions rotor.")
+            } else {
+                NATIVE_INSTRUCTIONS.to_owned()
+            }
+        } else if ctx.uses_touch() {
+            crate::touch::touch_wording(instructions)
+        } else {
+            instructions.to_owned()
+        }
+    }
+
+    fn is_editable(&self) -> bool {
+        self.ready
+            .as_ref()
+            .is_none_or(|ready| ready.no_typing.is_none())
+    }
+
+    fn has_ready_lines(&self) -> bool {
+        self.ready
+            .as_ref()
+            .is_some_and(|ready| !ready.lines.is_empty())
+    }
+
+    fn field_full(ctx: &mut Ctx<G>) {
+        ctx.play_ui(UiSound::Error);
+        ctx.say("The field is full.");
+    }
+
     fn insert(&mut self, ctx: &mut Ctx<G>, ch: char) {
         if let Some(ready) = self.ready.as_mut() {
             if let Some(why) = ready.no_typing.clone() {
@@ -190,8 +224,7 @@ impl<G: Game> TextEntryScreen<G> {
             ready.at = None;
         }
         if self.chars.len() >= self.max_len {
-            ctx.play_ui(UiSound::Error);
-            ctx.say("The field is full.");
+            Self::field_full(ctx);
             return;
         }
         self.chars.insert(self.cursor, ch);
@@ -259,6 +292,63 @@ impl<G: Game> State<G> for TextEntryScreen<G> {
         true
     }
 
+    fn native_text_field(&self) -> Option<NativeTextField> {
+        if !self.is_editable() {
+            return None;
+        }
+        Some(NativeTextField {
+            label: if self.label.is_empty() {
+                &self.heading
+            } else {
+                &self.label
+            }
+            .clone(),
+            text: self.text(),
+            cursor: self.chars[..self.cursor]
+                .iter()
+                .map(|ch| ch.len_utf16())
+                .sum(),
+            ready_lines: self.has_ready_lines(),
+        })
+    }
+
+    fn apply_native_text_edit(&mut self, ctx: &mut Ctx<G>, text: &str, cursor: usize) {
+        if !self.is_editable() {
+            return;
+        }
+        let mut offset = 0;
+        let mut caret = 0;
+        let mut chars = Vec::new();
+        for ch in text.chars() {
+            offset += ch.len_utf16();
+            if is_printable(ch) {
+                chars.push(ch);
+                caret += usize::from(offset <= cursor);
+            }
+        }
+        if chars.len() > self.max_len {
+            Self::field_full(ctx);
+            let suffix_len = chars[caret..]
+                .iter()
+                .rev()
+                .zip(self.chars.iter().rev())
+                .take_while(|(new, old)| new == old)
+                .count();
+            let Some(keep_before_suffix) = self.max_len.checked_sub(suffix_len) else {
+                return;
+            };
+            chars.drain(keep_before_suffix..chars.len() - suffix_len);
+            caret = caret.min(keep_before_suffix);
+        }
+        if !chars.is_empty() {
+            if let Some(ready) = self.ready.as_mut() {
+                ready.at = None;
+            }
+        }
+        self.chars = chars;
+        self.cursor = caret;
+    }
+
     fn enter(&mut self, ctx: &mut Ctx<G>) {
         let field = match (self.label.is_empty(), self.chars.is_empty()) {
             (true, true) => String::new(),
@@ -266,11 +356,7 @@ impl<G: Game> State<G> for TextEntryScreen<G> {
             (false, true) => self.label.clone(),
             (false, false) => format!("{}: {}", self.label, self.text()),
         };
-        let instructions = if ctx.uses_touch() {
-            crate::touch::touch_wording(&self.instructions)
-        } else {
-            self.instructions.clone()
-        };
+        let instructions = self.instructions_for(ctx, &self.instructions);
         let parts = [self.heading.as_str(), field.as_str(), &instructions];
         let line = parts
             .iter()
@@ -340,11 +426,7 @@ impl<G: Game> State<G> for TextEntryScreen<G> {
             self.heading.clone(),
             String::new(),
             field,
-            if ctx.uses_touch() {
-                crate::touch::touch_wording(&self.instructions)
-            } else {
-                self.instructions.clone()
-            },
+            self.instructions_for(ctx, &self.instructions),
         ]
     }
 
@@ -354,5 +436,9 @@ impl<G: Game> State<G> for TextEntryScreen<G> {
         } else {
             self.instructions.clone()
         }
+    }
+
+    fn help_pressed(&mut self, ctx: &mut Ctx<G>) {
+        ctx.say(self.instructions_for(ctx, &self.help(ctx)));
     }
 }

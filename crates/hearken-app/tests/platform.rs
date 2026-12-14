@@ -58,6 +58,18 @@ fn ios_touch_area_yields_to_text_entry_and_the_software_keyboard() {
 }
 
 #[test]
+fn ios_native_text_field_takes_focus_without_direct_touch() {
+    let bridge = include_str!("../ios/hk_touch.m");
+    assert!(bridge.contains("HKTextField : UITextField"));
+    assert!(bridge.contains("!_textEntryActive && !_softwareKeyboardVisible && !_field"));
+    assert!(bridge.contains("[_field becomeFirstResponder]"));
+    assert!(bridge.contains("self.isAccessibilityElement = NO"));
+    assert!(bridge.contains("UIAccessibilityLayoutChangedNotification, _field"));
+    assert!(bridge.contains("[closed resignFirstResponder]"));
+    assert!(bridge.contains("field.markedTextRange"));
+}
+
+#[test]
 fn a_key_press_carries_the_text_typed_with_it_and_its_repeat_flag() {
     let raw = vec![
         Event::KeyDown {

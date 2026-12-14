@@ -148,7 +148,14 @@ Settings has a Haptics row on a phone.
 When Direct Touch is active, the gestures above reach the game unchanged.
 Direct Touch is unavailable while a text field is open or the on-screen
 keyboard is visible. It is available again once the field and keyboard close.
-VoiceOver's own gestures also use the game's bindings:
+
+With VoiceOver on, editable text fields use the iOS keyboard and text-editing
+rotor. Move the cursor with the rotor, confirm with Return on the keyboard,
+or cancel with a two-finger scrub. In an empty chat field with ready lines,
+use Previous ready line or Next ready line in the Actions rotor, then Return
+to send the chosen line.
+
+On the game surface, VoiceOver's gestures use the game's bindings:
 
 | VoiceOver | Arrives as |
 | --- | --- |

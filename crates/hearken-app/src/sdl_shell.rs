@@ -29,6 +29,12 @@ pub struct SdlShell {
     touch: crate::touch::Recognizer,
     /// Whether the on-screen keyboard is up (phones only).
     text_input: bool,
+    #[cfg(target_os = "ios")]
+    native_text_field: bool,
+    #[cfg(target_os = "ios")]
+    native_ready_lines: bool,
+    #[cfg(target_os = "ios")]
+    native_field_closed_at: Option<Instant>,
     /// Whether the app is in the background, so each change is reported
     /// once however many ways the system says it.
     paused: bool,
@@ -104,6 +110,12 @@ impl SdlShell {
             timer,
             touch: crate::touch::Recognizer::new(),
             text_input: false,
+            #[cfg(target_os = "ios")]
+            native_text_field: false,
+            #[cfg(target_os = "ios")]
+            native_ready_lines: false,
+            #[cfg(target_os = "ios")]
+            native_field_closed_at: None,
             paused: false,
             #[cfg(feature = "visuals")]
             display: crate::visuals::Renderer::default(),
@@ -169,12 +181,26 @@ impl Shell for SdlShell {
         }
         let fingers = self.read_fingers(&events);
         let mut out = translate_events(events);
+        #[cfg(target_os = "ios")]
+        if self.native_text_field {
+            out.retain(|event| native_field_keeps_event(event, self.native_ready_lines));
+        }
         out.extend(fingers);
         out.extend(
             crate::platform::poll()
                 .into_iter()
                 .filter_map(|event| event.input()),
         );
+        #[cfg(target_os = "ios")]
+        if self.native_text_field {
+            dedup_native_field_exit(&mut out);
+        } else if let Some(closed_at) = self.native_field_closed_at {
+            if closed_at.elapsed() < NATIVE_FIELD_CLOSE_GRACE {
+                drop_trailing_native_field_exit(&mut out);
+            } else {
+                self.native_field_closed_at = None;
+            }
+        }
         self.note_pauses(&mut out);
         out
     }
@@ -191,6 +217,39 @@ impl Shell for SdlShell {
             self.video.text_input().stop();
             crate::platform::set_text_entry(false);
         }
+    }
+
+    #[cfg(target_os = "ios")]
+    fn wants_native_text_field(&self) -> bool {
+        crate::platform::touch_screen_reader()
+    }
+
+    #[cfg(target_os = "ios")]
+    fn set_native_text_field(&mut self, field: Option<crate::shell::NativeTextField>) -> bool {
+        if field.is_none() && !self.native_text_field {
+            return false;
+        }
+        if field.is_some() && self.text_input {
+            self.set_text_input(false);
+        }
+        let was_open = self.native_text_field;
+        self.native_text_field = crate::platform::ios::set_native_text_field(field.as_ref());
+        if was_open && !self.native_text_field {
+            self.native_field_closed_at = Some(Instant::now());
+        } else if self.native_text_field {
+            self.native_field_closed_at = None;
+        }
+        self.native_ready_lines = self.native_text_field
+            && field.is_some_and(|field| field.ready_lines && field.text.is_empty());
+        self.native_text_field
+    }
+
+    #[cfg(target_os = "ios")]
+    fn take_native_text_edit(&mut self) -> Option<(String, usize)> {
+        if !self.native_text_field {
+            return None;
+        }
+        crate::platform::ios::take_native_text_edit()
     }
 
     fn render(&mut self, lines: &[String]) {
@@ -240,6 +299,67 @@ impl Shell for SdlShell {
         let dt = now.duration_since(self.last).as_secs_f64();
         self.last = now;
         dt.min(0.25)
+    }
+}
+
+#[cfg(any(target_os = "ios", test))]
+const NATIVE_FIELD_CLOSE_GRACE: Duration = Duration::from_millis(150);
+
+#[cfg(any(target_os = "ios", test))]
+fn is_native_field_exit_key(key: Key) -> bool {
+    matches!(key, Key::Escape | Key::Return | Key::KpEnter)
+}
+
+/// Keeps at most one Escape and one Return/KpEnter per frame while a native
+/// iOS text field is open, so duplicate UIKit/VoiceOver exit events cannot
+/// pop both the editor and the screen underneath.
+#[cfg(any(target_os = "ios", test))]
+fn dedup_native_field_exit(events: &mut Vec<InputEvent>) {
+    let mut saw_escape = false;
+    let mut saw_return = false;
+    events.retain(|event| match event {
+        InputEvent::KeyDown {
+            key: Key::Escape, ..
+        } => {
+            let keep = !saw_escape;
+            saw_escape = true;
+            keep
+        }
+        InputEvent::KeyDown {
+            key: Key::Return | Key::KpEnter,
+            ..
+        } => {
+            let keep = !saw_return;
+            saw_return = true;
+            keep
+        }
+        _ => true,
+    });
+}
+
+/// Drops trailing Escape/Return/KpEnter key-downs arriving right after a
+/// native iOS text field closes (e.g. an asynchronous GCKeyboard/SDL key-down
+/// for the same press that UIKit's keyCommand or textFieldShouldReturn already
+/// handled).
+#[cfg(any(target_os = "ios", test))]
+fn drop_trailing_native_field_exit(events: &mut Vec<InputEvent>) {
+    events.retain(|event| {
+        !matches!(
+            event,
+            InputEvent::KeyDown { key, .. } if is_native_field_exit_key(*key)
+        )
+    });
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn native_field_keeps_event(event: &InputEvent, ready_lines: bool) -> bool {
+    match event {
+        InputEvent::KeyDown { key, .. } => {
+            matches!(key, Key::F1 | Key::F2)
+                || event.is_voice_switch()
+                || (ready_lines && matches!(key, Key::Up | Key::Down))
+        }
+        _ => true,
     }
 }
 
@@ -614,5 +734,63 @@ pub fn axis_from_sdl(axis: Axis) -> ControllerAxis {
         Axis::RightY => ControllerAxis::RightY,
         Axis::TriggerLeft => ControllerAxis::TriggerLeft,
         Axis::TriggerRight => ControllerAxis::TriggerRight,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_native_field_keeps_game_shortcuts_and_leaves_editing_to_uikit() {
+        let voice_switch = InputEvent::key_mods(
+            Key::V,
+            Mods {
+                ctrl: true,
+                ..Mods::SHIFT
+            },
+        );
+        assert!(native_field_keeps_event(&voice_switch, false));
+        assert!(native_field_keeps_event(&InputEvent::key_up(Key::V), false));
+        for key in [Key::Up, Key::Down] {
+            assert!(native_field_keeps_event(&InputEvent::key(key), true));
+            assert!(!native_field_keeps_event(&InputEvent::key(key), false));
+        }
+        assert!(!native_field_keeps_event(&InputEvent::typed('v'), true));
+        assert!(!native_field_keeps_event(&InputEvent::key(Key::Left), true));
+    }
+
+    #[test]
+    fn native_field_exit_keys_are_deduped_and_trailing_duplicates_dropped() {
+        let mut same_frame = vec![
+            InputEvent::key(Key::Escape),
+            InputEvent::key(Key::Escape),
+            InputEvent::key(Key::Return),
+            InputEvent::key(Key::KpEnter),
+            InputEvent::key(Key::F1),
+        ];
+        dedup_native_field_exit(&mut same_frame);
+        assert_eq!(
+            same_frame,
+            vec![
+                InputEvent::key(Key::Escape),
+                InputEvent::key(Key::Return),
+                InputEvent::key(Key::F1),
+            ]
+        );
+
+        let mut trailing = vec![
+            InputEvent::key(Key::Escape),
+            InputEvent::key(Key::Return),
+            InputEvent::key(Key::KpEnter),
+            InputEvent::key(Key::Down),
+            InputEvent::key_up(Key::Escape),
+        ];
+        drop_trailing_native_field_exit(&mut trailing);
+        assert_eq!(
+            trailing,
+            vec![InputEvent::key(Key::Down), InputEvent::key_up(Key::Escape)]
+        );
+        assert!(NATIVE_FIELD_CLOSE_GRACE >= Duration::from_millis(100));
     }
 }
