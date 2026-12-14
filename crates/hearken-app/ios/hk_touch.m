@@ -1,7 +1,7 @@
 // The touch area: a clear view over SDL's own that VoiceOver focuses.
 //
-// It is a direct-touch area, so with VoiceOver on the player's fingers
-// still reach the game, and it answers VoiceOver's own actions (activate,
+// When VoiceOver allows direct touch, the player's fingers reach the
+// game. The view also answers VoiceOver's own actions (activate,
 // escape, magic tap, the adjustable swipes, the three-finger scroll) for a
 // player who has turned direct touch off. Touches are passed up the
 // responder chain to SDL's view, which reports them as finger events; the
@@ -125,7 +125,7 @@ int32_t hk_voiceover_running(void) {
     self.accessibilityTraits =
         UIAccessibilityTraitAllowsDirectInteraction | UIAccessibilityTraitAdjustable;
     if (@available(iOS 17.0, *)) {
-        self.accessibilityDirectTouchOptions = UIAccessibilityDirectTouchOptionSilentOnTouch;
+        self.accessibilityDirectTouchOptions = UIAccessibilityDirectTouchOptionRequiresActivation;
     }
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     [center addObserver:self
@@ -149,7 +149,7 @@ int32_t hk_voiceover_running(void) {
     [NSNotificationCenter.defaultCenter removeObserver:self];
 }
 
-// VoiceOver came on: put its focus on the game so touches pass through.
+// VoiceOver came on: put its focus on the game.
 - (void)voiceOverChanged:(__unused NSNotification *)note {
     if (UIAccessibilityIsVoiceOverRunning()) {
         UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, self);
