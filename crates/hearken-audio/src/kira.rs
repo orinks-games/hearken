@@ -665,9 +665,23 @@ impl Effect for InsertEffect {
     }
 }
 
+struct HeadphoneEffect(crate::HeadphoneDsp);
+
+impl Effect for HeadphoneEffect {
+    fn process(&mut self, input: &mut [Frame], dt: f64, _info: &Info) {
+        if !self.0.begin((1.0 / dt) as f32) {
+            return;
+        }
+        for frame in input {
+            [frame.left, frame.right] = self.0.frame([frame.left, frame.right]);
+        }
+    }
+}
+
 fn insert_effect(insert: &Insert) -> Box<dyn Effect> {
     match insert {
         Insert::CabSpeakers(cab) => Box::new(InsertEffect(cab.processor())),
+        Insert::Headphones(source) => Box::new(HeadphoneEffect(source.processor())),
     }
 }
 

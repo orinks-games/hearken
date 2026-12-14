@@ -10,6 +10,7 @@ mod clips;
 #[cfg(feature = "kira")]
 mod decode;
 mod feed;
+mod headphones;
 #[cfg(feature = "kira")]
 mod kira;
 mod open;
@@ -35,6 +36,7 @@ pub use clips::{
 #[cfg(feature = "kira")]
 pub use decode::{probe_clip, ClipInfo};
 pub use feed::{Feed, FeedRead};
+pub use headphones::{HeadphoneDsp, HeadphoneSource};
 pub use open::{NO_SOUND_NOTICE, SHUTDOWN_WAIT};
 pub use pool::{Audio, Fades, Heard, LiveSound, PlayError, Sound};
 pub use recording::{Call, Recorder, RecordingBackend};
