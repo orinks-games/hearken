@@ -74,28 +74,36 @@ function mapZone(id, spec, size) {
   };
 }
 
+function comesBefore(distance, handle, other) {
+  return distance < other.distance || (distance === other.distance && handle < other.handle);
+}
+
 // Keep only the closest few even when a crowd meets at the same gate.
 function visible(zone, actor, hidden, radius, limit) {
   const recipients = [];
-  let visibleCount = 0;
+  const range = radius * radius;
+  let more = false;
   for (const neighbor of zone.neighbors(actor)) {
-    if (neighbor === actor || hidden(neighbor)) continue;
+    if (neighbor === actor) continue;
     const distance = (neighbor.x - actor.x) ** 2 + (neighbor.y - actor.y) ** 2;
-    if (distance > radius ** 2) continue;
+    if (distance > range) continue;
     const { handle, name, x, y } = neighbor;
+    // Only a visible player can establish overflow. After that, a player
+    // behind the cutoff cannot change the list or the overflow flag.
+    if (more && !comesBefore(distance, handle, recipients[limit - 1])) continue;
+    if (hidden(neighbor)) continue;
+    if (recipients.length === limit) more = true;
     let lo = 0;
     let hi = recipients.length;
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
-      const item = recipients[mid];
-      if (distance < item.distance || (distance === item.distance && handle < item.handle)) hi = mid;
+      if (comesBefore(distance, handle, recipients[mid])) hi = mid;
       else lo = mid + 1;
     }
     if (lo < limit) recipients.splice(lo, 0, { handle, name, x, y, distance });
     if (recipients.length > limit) recipients.pop();
-    visibleCount++;
   }
-  return { nearby: recipients.map(({ handle, name, x, y }) => ({ handle, name, x, y })), more: visibleCount > limit };
+  return { nearby: recipients.map(({ handle, name, x, y }) => ({ handle, name, x, y })), more };
 }
 
 /**

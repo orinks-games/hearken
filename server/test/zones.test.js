@@ -185,6 +185,58 @@ test("a crowd cannot push the closest players out of a bounded response", async 
   assert.equal(join(2001).error, "zone-full");
 });
 
+test("a full nearby list still admits a closer player and a better tie", () => {
+  const positions = memoryPositions();
+  const world = createWorld({
+    start: "park", radius: 4, limit: 2, positions,
+    zones: { park: { width: 16, height: 16, spawn: { x: 5, y: 5 } } },
+  });
+  const join = (handle, x, y) => {
+    positions.save(handle, { zone: "park", x, y, ready: 0 });
+    return world.act({ id: handle, handle, name: handle }, "enter", {}, 1000, () => false).body;
+  };
+  // All these players share one index cell. The last two beat the cutoff.
+  join("dee", 8, 5);
+  join("cy", 5, 8);
+  join("ed", 9, 5);
+  join("zoe", 6, 5);
+  join("al", 8, 5);
+  join("far", 9, 9);
+  const viewer = { id: "viewer", handle: "viewer", name: "viewer" };
+  const checked = [];
+  const view = world.act(viewer, "enter", {}, 1000, (p) => {
+    checked.push(p.handle);
+    return false;
+  }).body;
+  assert.deepEqual(view.nearby.map((p) => p.handle), ["zoe", "al"]);
+  assert.equal(view.more, true);
+  assert.ok(!checked.includes("far"), "skip visibility checks outside the circle");
+
+  const exact = world.act(viewer, "look", { session: view.session }, 1001,
+    (p) => p.handle !== "al" && p.handle !== "zoe").body;
+  assert.deepEqual(exact.nearby, view.nearby);
+  assert.equal(exact.more, false, "hidden players do not count as overflow");
+});
+
+test("extra players behind a settled cutoff need no further visibility checks", () => {
+  const world = createWorld({
+    start: "gate", limit: 2,
+    zones: { gate: { width: 1, height: 1, spawn: { x: 0, y: 0 } } },
+  });
+  const enter = (id, hidden) => world.act(
+    { id, name: id, handle: id }, "enter", {}, 1000, hidden,
+  ).body;
+  for (const name of ["a", "b", "c", "d", "e", "f"]) enter(name, () => false);
+  const checked = [];
+  const view = enter("z", (player) => {
+    checked.push(player.handle);
+    return player.id === "c";
+  });
+  assert.deepEqual(view.nearby.map((p) => p.handle), ["a", "b"]);
+  assert.equal(view.more, true);
+  assert.deepEqual(checked, ["a", "b", "c", "d"]);
+});
+
 test("invalid or unauthenticated requests and missing worlds are refused", async () => {
   const { call, accounts } = setup({}, { limits: { zoneActionsPerMinute: 3 } });
   assert.equal((await call(null, "enter", {}, 401)).error, "signed-out");
