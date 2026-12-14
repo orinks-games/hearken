@@ -294,30 +294,6 @@ fn native_field_keeps_event(event: &InputEvent, ready_lines: bool) -> bool {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_native_field_keeps_game_shortcuts_and_leaves_editing_to_uikit() {
-        let voice_switch = InputEvent::key_mods(
-            Key::V,
-            Mods {
-                ctrl: true,
-                ..Mods::SHIFT
-            },
-        );
-        assert!(native_field_keeps_event(&voice_switch, false));
-        assert!(native_field_keeps_event(&InputEvent::key_up(Key::V), false));
-        for key in [Key::Up, Key::Down] {
-            assert!(native_field_keeps_event(&InputEvent::key(key), true));
-            assert!(!native_field_keeps_event(&InputEvent::key(key), false));
-        }
-        assert!(!native_field_keeps_event(&InputEvent::typed('v'), true));
-        assert!(!native_field_keeps_event(&InputEvent::key(Key::Left), true));
-    }
-}
-
 /// The rest of the frame, asleep.
 #[cfg(not(any(target_os = "ios", target_os = "macos")))]
 fn wait_out_frame(rest: Duration) {
@@ -689,5 +665,29 @@ pub fn axis_from_sdl(axis: Axis) -> ControllerAxis {
         Axis::RightY => ControllerAxis::RightY,
         Axis::TriggerLeft => ControllerAxis::TriggerLeft,
         Axis::TriggerRight => ControllerAxis::TriggerRight,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_native_field_keeps_game_shortcuts_and_leaves_editing_to_uikit() {
+        let voice_switch = InputEvent::key_mods(
+            Key::V,
+            Mods {
+                ctrl: true,
+                ..Mods::SHIFT
+            },
+        );
+        assert!(native_field_keeps_event(&voice_switch, false));
+        assert!(native_field_keeps_event(&InputEvent::key_up(Key::V), false));
+        for key in [Key::Up, Key::Down] {
+            assert!(native_field_keeps_event(&InputEvent::key(key), true));
+            assert!(!native_field_keeps_event(&InputEvent::key(key), false));
+        }
+        assert!(!native_field_keeps_event(&InputEvent::typed('v'), true));
+        assert!(!native_field_keeps_event(&InputEvent::key(Key::Left), true));
     }
 }
