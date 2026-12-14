@@ -83,8 +83,6 @@ pub(super) fn poll() -> Vec<NativeEvent> {
             10 => NativeEvent::Paused,
             11 => NativeEvent::Resumed,
             12 => NativeEvent::KeyboardChanged,
-            13 => NativeEvent::PreviousCharacter,
-            14 => NativeEvent::NextCharacter,
             _ => break,
         });
     }
