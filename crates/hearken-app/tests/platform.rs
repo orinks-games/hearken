@@ -11,6 +11,14 @@ use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::{Keycode, Mod};
 
 #[test]
+fn ios_touch_area_requires_voiceover_activation() {
+    let bridge = include_str!("../ios/hk_touch.m");
+    assert!(bridge.contains("UIAccessibilityTraitAllowsDirectInteraction"));
+    assert!(bridge.contains("UIAccessibilityDirectTouchOptionRequiresActivation"));
+    assert!(!bridge.contains("UIAccessibilityDirectTouchOptionSilentOnTouch"));
+}
+
+#[test]
 fn a_key_press_carries_the_text_typed_with_it_and_its_repeat_flag() {
     let raw = vec![
         Event::KeyDown {
