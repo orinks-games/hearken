@@ -1,5 +1,5 @@
 //! Translate lines from stdin with one or more PO files, for checking a
-//! catalog by hand: `cargo run -p hearken-l10n --example say -- es a.po [b.po]`.
+//! catalog by hand: `cargo run -p hearken-l10n --example translate -- es a.po [b.po]`.
 //! A line that is not fully translated is marked with `!`.
 
 use std::io::BufRead;

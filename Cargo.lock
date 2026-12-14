@@ -1304,11 +1304,13 @@ dependencies = [
 
 [[package]]
 name = "hearken-pack"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chacha20poly1305",
  "getrandom 0.4.3",
  "hearken-bake",
+ "hkdf",
+ "sha2 0.11.1",
  "tempfile",
 ]
 

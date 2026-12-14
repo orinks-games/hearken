@@ -82,7 +82,9 @@ pub fn release(project: &Project, options: &Options) -> Result<PathBuf, String> 
     let hex = key.as_ref().map(hearken_pack::key_hex).unwrap_or_default();
     // Always passed, empty when the game does not seal, so a key in the
     // developer's shell never reaches a release by accident.
-    let seal = crate::seal_key::release_key(project)?.map(|k| k.to_hex());
+    let seal_key = crate::seal_key::release_key(project)?;
+    let seed = folder_seed(project, seal_key.as_ref())?;
+    let seal = seal_key.map(|k| k.to_hex());
     // The public half goes into the game; the secret signs the manifest.
     let update = crate::update_key::release_key(project)?;
     let identity = match &update {
@@ -154,7 +156,7 @@ pub fn release(project: &Project, options: &Options) -> Result<PathBuf, String> 
         let from = project.dir.join(item);
         if let (Some(key), SOUNDS) = (&key, item.as_str()) {
             if from.is_dir() {
-                pack(&from, &layout.resources, key)?;
+                pack_sounds(&from, &layout.resources, key, seed.as_ref())?;
                 packed = true;
                 continue;
             }
@@ -168,7 +170,12 @@ pub fn release(project: &Project, options: &Options) -> Result<PathBuf, String> 
     if let (Some(key), false) = (&key, packed) {
         // A packed build reads only its pack, so it still gets one.
         println!("Nothing to pack: the release includes no {SOUNDS} folder.");
-        pack(&stage.join(".nothing-to-pack"), &layout.resources, key)?;
+        pack_sounds(
+            &stage.join(".nothing-to-pack"),
+            &layout.resources,
+            key,
+            seed.as_ref(),
+        )?;
     }
     if cfg!(windows) {
         windows_runtime(&project.release_dir(), &stage)?;
@@ -459,13 +466,59 @@ pub(crate) fn engine_reads_packs(dir: &Path) -> Result<(), String> {
     }
 }
 
-/// Writes `sounds` into the stage as `sounds.pak`, checks it opens with
+/// Grouped packs require a reader that understands the new catalog.
+/// Fail before building rather than shipping an old program with no audio.
+fn folder_seed(
+    project: &Project,
+    seal: Option<&hearken_seal::Key>,
+) -> Result<Option<[u8; 32]>, String> {
+    if !project.pack_by_folder {
+        return Ok(None);
+    }
+    let lock = std::fs::read_to_string(project.dir.join("Cargo.lock"))
+        .map_err(|e| format!("Cannot check the game's pack reader: {e}"))?;
+    let mut readers = lock.split("[[package]]").filter(|entry| {
+        entry
+            .lines()
+            .any(|line| line.trim() == "name = \"hearken-pack\"")
+    });
+    let supported = readers.next().is_some_and(|entry| {
+        entry
+            .lines()
+            .any(|line| line.trim().starts_with("version = \"0.2."))
+    });
+    if !supported || readers.next().is_some() {
+        return Err("pack-by-folder requires a single hearken-pack 0.2.x reader. Update the game's Hearken pin and lockfile.".into());
+    }
+    if let Some(key) = seal {
+        return Ok(Some(key.sound_pack_seed(&project.package)));
+    }
+    let key = std::env::var("HEARKEN_PACK_SECRET")
+        .ok()
+        .and_then(|hex| hearken_seal::Key::from_hex(&hex))
+        .ok_or("For pack-by-folder without sealed saves, set HEARKEN_PACK_SECRET to the same 64 random hex digits on each build.")?;
+    Ok(Some(key.sound_pack_seed(&project.package)))
+}
+
+/// Writes the sound pack, checks it opens with
 /// `key`, and copies any file in it that is not a sound (credits, say) loose
 /// into the stage's `sounds` folder.
 pub(crate) fn pack(sounds: &Path, stage: &Path, key: &[u8; 32]) -> Result<(), String> {
+    pack_sounds(sounds, stage, key, None)
+}
+
+fn pack_sounds(
+    sounds: &Path,
+    stage: &Path,
+    key: &[u8; 32],
+    seed: Option<&[u8; 32]>,
+) -> Result<(), String> {
     let out = stage.join(hearken_pack::FILE_NAME);
-    let written = hearken_pack::write(sounds, &out, key)
-        .map_err(|e| format!("Could not pack {}: {e}", sounds.display()))?;
+    let written = match seed {
+        Some(seed) => hearken_pack::write_grouped(sounds, &out, key, seed),
+        None => hearken_pack::write(sounds, &out, key),
+    }
+    .map_err(|e| format!("Could not pack {}: {e}", sounds.display()))?;
     let pack = hearken_pack::Pack::open(&out, key)
         .map_err(|e| format!("The sound pack does not open: {e}"))?;
     if pack.len() != written.sounds {
@@ -819,3 +872,6 @@ mod tests {
         assert_eq!(platform("macos", "x86_64"), "macos");
     }
 }
+
+#[cfg(test)]
+mod pack_tests;
