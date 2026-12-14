@@ -49,6 +49,16 @@ impl Key {
         format!("k1:{hex}")
     }
 
+    /// An independent seed for reproducible sound groups. It never encrypts
+    /// a save or goes into the catalog. Different games get separate seeds.
+    pub fn sound_pack_seed(&self, game: &str) -> [u8; 32] {
+        let hk = hkdf::Hkdf::<Sha256>::new(Some(b"hearken/sound-pack-seed/v1"), &self.0);
+        let mut seed = [0; 32];
+        hk.expand(game.as_bytes(), &mut seed)
+            .expect("32 bytes is a valid HKDF-SHA256 length");
+        seed
+    }
+
     /// The key that seals files, derived from the secret.
     pub(crate) fn file_key(&self) -> [u8; 32] {
         let hk = hkdf::Hkdf::<Sha256>::new(Some(b"hearken-seal"), &self.0);
@@ -68,6 +78,15 @@ impl std::fmt::Debug for Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pack_seeds_are_separate_from_saves_and_from_other_games() {
+        let key = Key::from_bytes([42; 32]);
+        let seed = key.sound_pack_seed("parlor");
+        assert_ne!(seed, key.file_key());
+        assert_ne!(seed, key.sound_pack_seed("other"));
+        assert_eq!(seed, key.sound_pack_seed("parlor"));
+    }
 
     #[test]
     fn the_id_names_the_key_without_showing_it() {

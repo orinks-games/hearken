@@ -5,6 +5,7 @@
 //! [package.metadata.hearken]
 //! portable = true                                  # saves beside the game
 //! pack = true                                      # sounds in an encrypted sounds.pak
+//! pack-by-folder = true                           # desktop updates can reuse unmodified folders
 //! seal = true                                      # data written through ctx.vault is sealed
 //! seal-id = "k1:3f9a0c2e7b14d685"                  # the seal key's ID, checked by release
 //! update = true                                    # releases sign an update manifest
@@ -49,6 +50,8 @@ pub struct Project {
     /// Whether a release ships the `sounds` folder as an encrypted
     /// `sounds.pak` instead of loose files.
     pub pack: bool,
+    /// Split the desktop pack by top-level sound folder for incremental updates.
+    pub pack_by_folder: bool,
     /// Whether a release seals the game's data files (see `seal_key`).
     pub seal: bool,
     /// The committed ID of the game's seal key, which a release must match.
@@ -289,6 +292,15 @@ impl Project {
         let target_dir = meta["target_directory"]
             .as_str()
             .map_or_else(|| dir.join("target"), PathBuf::from);
+        let pack = hearken["pack"].as_bool().unwrap_or(false);
+        let pack_by_folder = match hearken.get("pack-by-folder") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            _ => return Err("Set pack-by-folder to true or false.".into()),
+        };
+        if pack_by_folder && !pack {
+            return Err("pack-by-folder requires pack = true.".into());
+        }
         Ok(Project {
             dir,
             target_dir,
@@ -296,7 +308,8 @@ impl Project {
             version: pkg["version"].as_str().unwrap_or("0.0.0").to_string(),
             default_features: strings(&pkg["features"]["default"]),
             portable: hearken["portable"].as_bool().unwrap_or(false),
-            pack: hearken["pack"].as_bool().unwrap_or(false),
+            pack,
+            pack_by_folder,
             seal: hearken["seal"].as_bool().unwrap_or(false),
             seal_id: hearken["seal-id"].as_str().map(String::from),
             update: hearken["update"].as_bool().unwrap_or(false),
@@ -326,6 +339,7 @@ impl Project {
             default_features: Vec::new(),
             portable: false,
             pack: false,
+            pack_by_folder: false,
             seal: false,
             seal_id: None,
             update: false,
@@ -524,6 +538,23 @@ mod tests {
         assert_eq!(p.app_name, "parlor");
         assert_eq!(p.bundle_id, "io.hearken.parlor");
         assert_eq!(p.icon, None);
+    }
+
+    #[test]
+    fn reusable_sound_folders_are_opt_in_and_require_packing() {
+        let parse = |metadata| Project::from_metadata(&game(Value::Null, metadata), None);
+        assert!(
+            !parse(serde_json::json!({"pack":true}))
+                .unwrap()
+                .pack_by_folder
+        );
+        assert!(
+            parse(serde_json::json!({"pack":true,"pack-by-folder":true}))
+                .unwrap()
+                .pack_by_folder
+        );
+        assert!(parse(serde_json::json!({"pack-by-folder":true})).is_err());
+        assert!(parse(serde_json::json!({"pack":true,"pack-by-folder":"yes"})).is_err());
     }
 
     #[test]
