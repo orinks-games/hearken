@@ -109,9 +109,15 @@ int32_t hk_voiceover_running(void) {
 }
 
 @interface HKTouchView : UIView
+- (void)setTextEntryActive:(BOOL)active;
 @end
 
-@implementation HKTouchView
+static __weak HKTouchView *hk_touch_area;
+
+@implementation HKTouchView {
+    BOOL _textEntryActive;
+    BOOL _softwareKeyboardVisible;
+}
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
@@ -132,6 +138,14 @@ int32_t hk_voiceover_running(void) {
                selector:@selector(voiceOverChanged:)
                    name:UIAccessibilityVoiceOverStatusDidChangeNotification
                  object:nil];
+    [center addObserver:self
+               selector:@selector(keyboardWillShow:)
+                   name:UIKeyboardWillShowNotification
+                 object:nil];
+    [center addObserver:self
+               selector:@selector(keyboardDidHide:)
+                   name:UIKeyboardDidHideNotification
+                 object:nil];
     if (@available(iOS 14.0, *)) {
         [center addObserver:self
                    selector:@selector(keyboardChanged:)
@@ -149,9 +163,43 @@ int32_t hk_voiceover_running(void) {
     [NSNotificationCenter.defaultCenter removeObserver:self];
 }
 
+- (BOOL)allowsDirectTouch {
+    return !_textEntryActive && !_softwareKeyboardVisible;
+}
+
+- (void)updateDirectTouch {
+    UIAccessibilityTraits traits = self.accessibilityTraits;
+    BOOL allowsDirectTouch = [self allowsDirectTouch];
+    UIAccessibilityTraits next = allowsDirectTouch
+        ? traits | UIAccessibilityTraitAllowsDirectInteraction
+        : traits & ~UIAccessibilityTraitAllowsDirectInteraction;
+    if (next == traits) {
+        return;
+    }
+    self.accessibilityTraits = next;
+    if (allowsDirectTouch && self.window && UIAccessibilityIsVoiceOverRunning()) {
+        UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, self);
+    }
+}
+
+- (void)setTextEntryActive:(BOOL)active {
+    _textEntryActive = active;
+    [self updateDirectTouch];
+}
+
+- (void)keyboardWillShow:(__unused NSNotification *)note {
+    _softwareKeyboardVisible = YES;
+    [self updateDirectTouch];
+}
+
+- (void)keyboardDidHide:(__unused NSNotification *)note {
+    _softwareKeyboardVisible = NO;
+    [self updateDirectTouch];
+}
+
 // VoiceOver came on: put its focus on the game.
 - (void)voiceOverChanged:(__unused NSNotification *)note {
-    if (UIAccessibilityIsVoiceOverRunning()) {
+    if ([self allowsDirectTouch] && UIAccessibilityIsVoiceOverRunning()) {
         UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, self);
     }
 }
@@ -219,6 +267,10 @@ void hk_defer_screen_edges(UIViewController *controller);
 void hk_no_editing_gestures(UIViewController *controller);
 void hk_use_hardware_vertical_arrows(UIViewController *controller);
 
+void hk_touch_set_text_entry(int32_t active) {
+    [hk_touch_area setTextEntryActive:active != 0];
+}
+
 // Lay the touch area over SDL's view. `label` is what VoiceOver calls it:
 // the game's name. Returns 1 when the area is in place.
 int32_t hk_touch_install(const char *label) {
@@ -230,6 +282,7 @@ int32_t hk_touch_install(const char *label) {
     HKTouchView *area = [[HKTouchView alloc] initWithFrame:host.bounds];
     area.accessibilityLabel = label ? [NSString stringWithUTF8String:label] : nil;
     [host addSubview:area];
+    hk_touch_area = area;
     hk_defer_screen_edges(window.rootViewController);
     hk_no_editing_gestures(window.rootViewController);
     hk_use_hardware_vertical_arrows(window.rootViewController);

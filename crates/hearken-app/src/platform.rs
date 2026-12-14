@@ -117,6 +117,11 @@ pub(crate) fn install(_title: &str) {
     native::install(_title);
 }
 
+pub(crate) fn set_text_entry(_active: bool) {
+    #[cfg(target_os = "ios")]
+    ios::set_text_entry(_active);
+}
+
 /// What the native side reported since the last call.
 pub(crate) fn poll() -> Vec<NativeEvent> {
     #[cfg(any(target_os = "ios", target_os = "android"))]
