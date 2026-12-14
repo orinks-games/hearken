@@ -243,6 +243,7 @@ mod tests {
             default_features: Vec::new(),
             portable: true,
             pack: true,
+            pack_by_folder: false,
             seal: false,
             seal_id: None,
             update: false,

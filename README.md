@@ -53,7 +53,7 @@ A game depends on one crate, `hearken`, which brings in the rest:
 | `hearken-speech` | Screen reader, braille and text-to-speech output through Prism. Includes an event voice with pacing, priorities and repeat suppression, and a verbosity table the player sets. |
 | `hearken-audio` | A pool of positioned sounds, buses and live voices, played through [Kira](https://github.com/tesselode/kira), which compiles into the game. |
 | `hearken-synth` | Sound made with [fundsp](https://github.com/SamiPerttu/fundsp): built-in menu earcons, a default sound for every category, and recipes for live voices such as engines. A game can make sound with no sound files at all. |
-| `hearken-pack` | A release's sounds in one encrypted, authenticated `sounds.pak`, so players cannot browse or replace them. Written by `hearken release`, read by `hearken-audio`. |
+| `hearken-pack` | Encrypted sound packs, with an optional pack per folder for smaller updates. Written by `hearken release`, read by `hearken-audio`. |
 | `hearken-seal` | A game's records and saves, sealed in a release so a player cannot edit, swap or restore them (`ctx.vault`, `hearken::seal`). |
 | `hearken-replay` | Verified online runs: a run recorded as its seed and inputs, and the game's rules built for WebAssembly so a server can replay it and trust only the result it computes (`hearken::replay`, `ctx.online` with the `online` feature). The server side is `server/`; see `docs/online.md`. |
 | `hearken-bake` | Build scripts only: puts a release's keys into the program as scattered shares. |
@@ -500,7 +500,8 @@ one program that depends on `hearken`:
 ```toml
 [package.metadata.hearken]
 portable = true                               # saves beside the game
-pack = true                                   # sounds in an encrypted sounds.pak
+pack = true                                   # encrypt the sounds
+pack-by-folder = true                         # optional, reuse unchanged folders on updates
 seal = true                                   # data written through ctx.vault is sealed
 seal-id = "k1:3f9a0c2e7b14d685"               # the seal key's ID, added after the first release
 update = true                                 # releases sign an update manifest
@@ -531,18 +532,29 @@ nothing is built.
 A portable release carries `portable.txt`, so the game keeps its settings,
 saves and log in a `saves` folder beside it instead of the user's folder.
 
-A packed release ships the `sounds` folder as one file, `sounds.pak`, so a
-player who opens the zip cannot listen to the sounds or read their names,
-and a game's secrets stay secret. Each release is encrypted and
-authenticated (ChaCha20-Poly1305) with
-a new random key, built into that release's program and kept nowhere else,
-so no one tool opens every Hearken game, and a tool made for one release
-does not open the next. The key is split into shares that are put back
-together only when the pack is opened, so it is not sitting whole in the
-program's bytes, and sounds stay encrypted in memory except while they
-play. Any changed byte is caught: a damaged pack plays only the game's
-built-in sounds and tells the player to reinstall, and a changed sound
-plays nothing. A packed release reads its pack and nothing else, so a
+By default, a packed release puts all the audio in `sounds.pak`. For
+smaller updates, set `pack-by-folder = true` alongside `pack = true` and
+use a game built with `hearken-pack` 0.2.x. Desktop builds then put an
+encrypted catalog in `sounds.pak` and one encrypted file per top-level
+sound folder in `sound-packs/`. Sounds directly under `sounds/` share a
+separate pack. Keep both the catalog and its packs beside the game.
+
+The first update from a single pack replaces all the audio. Later Windows
+and Mac ZIP updates can reuse matching packs. Editing one clip replaces
+its folder's pack. Small files can still travel with the update, and the
+updater can fall back to the full archive. Linux tarballs are still full
+downloads. iOS continues to use a single pack.
+
+Each release has a fresh random key for its catalog or single pack.
+Grouped builds derive separate keys from the game's seal key and the
+contents of each folder. Games without sealed saves need a stable
+`HEARKEN_PACK_SECRET` (64 random hex digits kept outside the repository).
+Changing the secret or package name changes every pack. The filenames
+hide the folder names, but matching bytes reveal which groups stayed the
+same. The game can decrypt its own sounds, so this discourages casual
+browsing. ChaCha20-Poly1305 detects edits to the catalog, indexes and clips.
+A damaged index triggers the reinstall warning. A damaged clip cannot play.
+A packed release reads its pack and nothing else, so a
 loose `sounds` folder or `MY_GAME_SOUNDS` cannot replace its sounds. Files
 in `sounds` that are not sounds, such as credits, still ship loose.
 Developer builds and `hearken play` read the loose folder as before, and
