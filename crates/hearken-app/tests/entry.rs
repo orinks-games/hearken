@@ -45,9 +45,11 @@ fn native_edits_preserve_the_caret_and_normalize_pasted_text() {
     entry.apply_native_text_edit(&mut h.app.ctx, "A😀BC", 1);
     assert_eq!(entry.cursor(), 1);
     assert_eq!(entry.native_text_field().unwrap().cursor, 1);
+    h.clear();
     entry.apply_native_text_edit(&mut h.app.ctx, "Ax😀BC", 2);
     assert_eq!(entry.text(), "A😀BC");
     assert_eq!(entry.cursor(), 1);
+    assert_eq!(h.spoken(), ["The field is full."]);
     entry.apply_native_text_edit(&mut h.app.ctx, "", 0);
     assert!(entry.text().is_empty());
     assert_eq!(entry.cursor(), 0);

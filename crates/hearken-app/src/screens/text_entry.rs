@@ -208,6 +208,11 @@ impl<G: Game> TextEntryScreen<G> {
             .is_some_and(|ready| !ready.lines.is_empty())
     }
 
+    fn field_full(ctx: &mut Ctx<G>) {
+        ctx.play_ui(UiSound::Error);
+        ctx.say("The field is full.");
+    }
+
     fn insert(&mut self, ctx: &mut Ctx<G>, ch: char) {
         if let Some(ready) = self.ready.as_mut() {
             if let Some(why) = ready.no_typing.clone() {
@@ -219,8 +224,7 @@ impl<G: Game> TextEntryScreen<G> {
             ready.at = None;
         }
         if self.chars.len() >= self.max_len {
-            ctx.play_ui(UiSound::Error);
-            ctx.say("The field is full.");
+            Self::field_full(ctx);
             return;
         }
         self.chars.insert(self.cursor, ch);
@@ -308,7 +312,7 @@ impl<G: Game> State<G> for TextEntryScreen<G> {
         })
     }
 
-    fn apply_native_text_edit(&mut self, _ctx: &mut Ctx<G>, text: &str, cursor: usize) {
+    fn apply_native_text_edit(&mut self, ctx: &mut Ctx<G>, text: &str, cursor: usize) {
         if !self.is_editable() {
             return;
         }
@@ -323,6 +327,7 @@ impl<G: Game> State<G> for TextEntryScreen<G> {
             }
         }
         if chars.len() > self.max_len {
+            Self::field_full(ctx);
             let suffix_len = chars[caret..]
                 .iter()
                 .rev()
