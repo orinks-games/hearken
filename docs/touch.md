@@ -145,9 +145,10 @@ Settings has a Haptics row on a phone.
 
 ## VoiceOver
 
-With VoiceOver on, the game's view is a direct touch area, so the gestures
-above reach the game unchanged. VoiceOver's own gestures arrive as gestures
-too, so a game handles them with the same bindings:
+When Direct Touch is active, the gestures above reach the game unchanged.
+Direct Touch is unavailable while a text field is open or the on-screen
+keyboard is visible. It is available again once the field and keyboard close.
+VoiceOver's own gestures also use the game's bindings:
 
 | VoiceOver | Arrives as |
 | --- | --- |

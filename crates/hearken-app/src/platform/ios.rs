@@ -8,6 +8,7 @@ use crate::touch::{Direction, Haptic};
 
 extern "C" {
     fn hk_touch_install(label: *const c_char) -> i32;
+    fn hk_touch_set_text_entry(active: i32);
     fn hk_touch_next() -> i32;
     fn hk_touch_haptic(kind: i32);
     fn hk_keyboard_connected() -> i32;
@@ -57,6 +58,11 @@ pub(super) fn install(title: &str) {
     if installed == 0 {
         log::warn!("touch: no UIKit window to lay the touch area over; VoiceOver gestures are off");
     }
+}
+
+pub(super) fn set_text_entry(active: bool) {
+    // SAFETY: called by the SDL shell on the main thread, with no pointers.
+    unsafe { hk_touch_set_text_entry(i32::from(active)) };
 }
 
 pub(super) fn poll() -> Vec<NativeEvent> {

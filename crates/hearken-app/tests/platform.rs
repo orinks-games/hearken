@@ -19,6 +19,45 @@ fn ios_touch_area_requires_voiceover_activation() {
 }
 
 #[test]
+fn ios_touch_area_yields_to_text_entry_and_the_software_keyboard() {
+    let bridge = include_str!("../ios/hk_touch.m");
+    assert!(bridge.contains("!_textEntryActive && !_softwareKeyboardVisible"));
+    assert!(bridge.contains("traits | UIAccessibilityTraitAllowsDirectInteraction"));
+    assert!(bridge.contains("traits & ~UIAccessibilityTraitAllowsDirectInteraction"));
+    for (notification, handler, update) in [
+        (
+            "UIKeyboardWillShowNotification",
+            "keyboardWillShow",
+            "_softwareKeyboardVisible = YES;",
+        ),
+        (
+            "UIKeyboardDidHideNotification",
+            "keyboardDidHide",
+            "_softwareKeyboardVisible = NO;",
+        ),
+    ] {
+        assert!(bridge.contains(notification));
+        let selector = format!("){}:", handler);
+        let body = bridge
+            .split_once(&selector)
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(body.contains(update));
+        assert!(body.contains("[self updateDirectTouch]"));
+    }
+    assert!(bridge
+        .lines()
+        .zip(bridge.lines().skip(1))
+        .any(|(line, next)| {
+            line.trim() == "_textEntryActive = active;"
+                && next.trim() == "[self updateDirectTouch];"
+        }));
+}
+
+#[test]
 fn a_key_press_carries_the_text_typed_with_it_and_its_repeat_flag() {
     let raw = vec![
         Event::KeyDown {

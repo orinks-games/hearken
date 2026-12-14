@@ -185,9 +185,11 @@ impl Shell for SdlShell {
         }
         self.text_input = on;
         if on {
+            crate::platform::set_text_entry(true);
             self.video.text_input().start();
         } else {
             self.video.text_input().stop();
+            crate::platform::set_text_entry(false);
         }
     }
 
