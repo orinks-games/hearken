@@ -833,7 +833,7 @@ impl<G: Game> Ctx<G> {
     /// down with two fingers", "Swipe up and hold". Write prompts with this
     /// rather than "Press {control_name}", which reads wrong for a gesture.
     pub fn control_prompt(&self, action: G::Action) -> String {
-        match self.bindings.gestures(action).first() {
+        match self.bindings.gestures(action).into_iter().next() {
             Some(gesture) if self.uses_touch() => gesture.instruction(),
             _ => format!("Press {}", self.control_name(action)),
         }

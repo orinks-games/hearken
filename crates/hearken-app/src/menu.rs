@@ -246,6 +246,11 @@ pub trait Menu: Sized + 'static {
         ctx.say_queued(current);
     }
 
+    /// See [`State::touch_mode`].
+    fn touch_mode(&self) -> crate::touch::TouchMode {
+        crate::touch::TouchMode::Menu
+    }
+
     /// See [`State::takes_text`]: a menu that captures whole keys says so.
     fn takes_text(&self) -> bool {
         false
@@ -557,6 +562,9 @@ impl<M: Menu> State<M::Game> for M {
     }
     fn resume_with(&mut self, ctx: &mut Ctx<M::Game>, result: &str) {
         Menu::resume_with(self, ctx, result)
+    }
+    fn touch_mode(&self) -> crate::touch::TouchMode {
+        Menu::touch_mode(self)
     }
     fn takes_text(&self) -> bool {
         Menu::takes_text(self)

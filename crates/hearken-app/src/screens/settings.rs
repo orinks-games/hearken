@@ -222,8 +222,8 @@ fn builtin_category(id: &str) -> Option<&'static str> {
         "duck" => SOUND,
         _ if id.starts_with("volume.") => SOUND,
         "display" | "display_text" | "display_motion" | "display_contrast" => DISPLAY,
-        "keyboard" | "controller_buttons" | "controller_keys" | "controller" | "rumble"
-        | "haptics" => CONTROLS,
+        "keyboard" | "controller_buttons" | "controller_keys" | "touch_gestures" | "controller"
+        | "rumble" | "haptics" => CONTROLS,
         "discord" | "online" | "chat" | "online_notices" | "show_me" | "mutes" => ONLINE,
         "updates" | "update_channel" | "update_at_start" => UPDATES,
         _ => return None,
@@ -656,6 +656,19 @@ impl<G: Game> Menu for SettingsScreen<G> {
             })
             .help("Put keyboard keys on free controller buttons, sticks and triggers."),
         ));
+        if (crate::platform::MOBILE || ctx.uses_touch())
+            && actions
+                .iter()
+                .any(|action| !action.default_gestures().is_empty())
+        {
+            rows.push(SettingsRow::new(
+                "touch_gestures",
+                MenuItem::new("Touch gestures", |_s: &mut Self, ctx: &mut Ctx<G>| {
+                    ctx.push(BindingsScreen::<G>::new(BindingDevice::Touch))
+                })
+                .help("Move any control to another touch gesture."),
+            ));
+        }
         rows.push(SettingsRow::new(
             "controller",
             MenuItem::new(
