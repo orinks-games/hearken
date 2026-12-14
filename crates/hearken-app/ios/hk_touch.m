@@ -7,8 +7,7 @@
 // responder chain to SDL's view, which reports them as finger events; the
 // gestures are recognized in Rust (crates/hearken-app/src/touch.rs).
 //
-// Everything this file reports is a plain number in a queue the game loop
-// drains with hk_touch_next().
+// Gestures go through hk_touch_next(); native text edits are read separately.
 
 #import <GameController/GameController.h>
 #import <UIKit/UIKit.h>
@@ -108,8 +107,54 @@ int32_t hk_voiceover_running(void) {
     return UIAccessibilityIsVoiceOverRunning();
 }
 
+@interface HKTextField : UITextField <UITextFieldDelegate>
+@property(nonatomic, copy) NSString *publishedText;
+@property(nonatomic) NSUInteger publishedCursor;
+@property(nonatomic, strong) NSData *publishedBytes;
+@end
+
+@implementation HKTextField
+
+- (BOOL)textFieldShouldReturn:(UITextField *)field {
+    if (!field.markedTextRange) {
+        hk_touch_push(HK_ACTIVATE);
+    }
+    return NO;
+}
+
+- (BOOL)accessibilityPerformEscape {
+    hk_touch_push(HK_ESCAPE);
+    return YES;
+}
+
+- (NSArray<UIKeyCommand *> *)keyCommands {
+    UIKeyCommand *escape = [UIKeyCommand keyCommandWithInput:UIKeyInputEscape
+                                              modifierFlags:0
+                                                     action:@selector(cancelField:)];
+    return [(super.keyCommands ?: @[]) arrayByAddingObject:escape];
+}
+
+- (void)cancelField:(__unused UIKeyCommand *)command {
+    [self accessibilityPerformEscape];
+}
+
+- (BOOL)previousReadyLine:(__unused UIAccessibilityCustomAction *)action {
+    hk_touch_push(HK_INCREMENT);
+    return YES;
+}
+
+- (BOOL)nextReadyLine:(__unused UIAccessibilityCustomAction *)action {
+    hk_touch_push(HK_DECREMENT);
+    return YES;
+}
+
+@end
+
 @interface HKTouchView : UIView
 - (void)setTextEntryActive:(BOOL)active;
+- (BOOL)setFieldLabel:(NSString *)label text:(NSString *)text cursor:(NSUInteger)cursor
+          readyLines:(BOOL)readyLines;
+- (const char *)takeFieldEdit:(size_t *)len cursor:(size_t *)cursor;
 @end
 
 static __weak HKTouchView *hk_touch_area;
@@ -117,6 +162,7 @@ static __weak HKTouchView *hk_touch_area;
 @implementation HKTouchView {
     BOOL _textEntryActive;
     BOOL _softwareKeyboardVisible;
+    HKTextField *_field;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -164,7 +210,7 @@ static __weak HKTouchView *hk_touch_area;
 }
 
 - (BOOL)allowsDirectTouch {
-    return !_textEntryActive && !_softwareKeyboardVisible;
+    return !_textEntryActive && !_softwareKeyboardVisible && !_field;
 }
 
 - (void)updateDirectTouch {
@@ -199,9 +245,117 @@ static __weak HKTouchView *hk_touch_area;
 
 // VoiceOver came on: put its focus on the game.
 - (void)voiceOverChanged:(__unused NSNotification *)note {
-    if ([self allowsDirectTouch] && UIAccessibilityIsVoiceOverRunning()) {
-        UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, self);
+    if (UIAccessibilityIsVoiceOverRunning()) {
+        if (_field) {
+            UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, _field);
+        } else if ([self allowsDirectTouch]) {
+            UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, self);
+        }
     }
+}
+
+- (BOOL)setFieldLabel:(NSString *)label text:(NSString *)text cursor:(NSUInteger)cursor
+          readyLines:(BOOL)readyLines {
+    if (!text) {
+        if (_field) {
+            HKTextField *closed = _field;
+            _field = nil;
+            self.isAccessibilityElement = YES;
+            closed.accessibilityCustomActions = nil;
+            [closed resignFirstResponder];
+            [closed removeFromSuperview];
+            [self updateDirectTouch];
+        }
+        return NO;
+    }
+    UIView *host = self.superview;
+    BOOL opening = !_field;
+    if (opening) {
+        if (!host.window) {
+            return NO;
+        }
+        _field = [[HKTextField alloc] initWithFrame:CGRectZero];
+        _field.delegate = _field;
+        _field.borderStyle = UITextBorderStyleRoundedRect;
+        _field.backgroundColor = UIColor.systemBackgroundColor;
+        _field.textColor = UIColor.labelColor;
+        _field.autocorrectionType = UITextAutocorrectionTypeNo;
+        _field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        _field.spellCheckingType = UITextSpellCheckingTypeNo;
+        _field.smartQuotesType = UITextSmartQuotesTypeNo;
+        _field.smartDashesType = UITextSmartDashesTypeNo;
+        _field.translatesAutoresizingMaskIntoConstraints = NO;
+        [host addSubview:_field];
+        UILayoutGuide *safe = host.safeAreaLayoutGuide;
+        NSLayoutYAxisAnchor *bottom = safe.bottomAnchor;
+        if (@available(iOS 15.0, *)) {
+            bottom = host.keyboardLayoutGuide.topAnchor;
+        }
+        [NSLayoutConstraint activateConstraints:@[
+            [_field.bottomAnchor constraintEqualToAnchor:bottom constant:-8],
+            [_field.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:8],
+            [_field.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-8],
+            [_field.heightAnchor constraintEqualToConstant:44],
+        ]];
+    }
+    if (![_field.accessibilityLabel isEqualToString:label]) {
+        _field.accessibilityLabel = label;
+    }
+    BOOL offersReadyLines = readyLines && text.length == 0;
+    if (offersReadyLines != (_field.accessibilityCustomActions.count > 0)) {
+        _field.accessibilityCustomActions = offersReadyLines ? @[
+            [[UIAccessibilityCustomAction alloc] initWithName:NSLocalizedString(@"Previous ready line", nil)
+                                                      target:_field
+                                                    selector:@selector(previousReadyLine:)],
+            [[UIAccessibilityCustomAction alloc] initWithName:NSLocalizedString(@"Next ready line", nil)
+                                                      target:_field
+                                                    selector:@selector(nextReadyLine:)],
+        ] : nil;
+    }
+    if (opening && ![_field becomeFirstResponder]) {
+        [_field removeFromSuperview];
+        _field = nil;
+        return NO;
+    }
+    if (opening) {
+        self.isAccessibilityElement = NO;
+        [self updateDirectTouch];
+    }
+    if (![_field.publishedText isEqualToString:text] || _field.publishedCursor != cursor) {
+        if (![_field.text isEqualToString:text]) {
+            _field.text = text;
+        }
+        UITextPosition *position = [_field positionFromPosition:_field.beginningOfDocument
+                                                        offset:(NSInteger)cursor];
+        if (position) {
+            _field.selectedTextRange = [_field textRangeFromPosition:position toPosition:position];
+        }
+        _field.publishedText = text;
+        _field.publishedCursor = cursor;
+    }
+    if (opening && UIAccessibilityIsVoiceOverRunning()) {
+        UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, _field);
+    }
+    return YES;
+}
+
+- (const char *)takeFieldEdit:(size_t *)len cursor:(size_t *)cursor {
+    HKTextField *field = _field;
+    if (!field || field.markedTextRange) {
+        return NULL;
+    }
+    NSString *text = field.text ?: @"";
+    NSUInteger offset = (NSUInteger)[field offsetFromPosition:field.beginningOfDocument
+                                                   toPosition:field.selectedTextRange.start ?: field.endOfDocument];
+    if ([text isEqualToString:field.publishedText] && offset == field.publishedCursor) {
+        return NULL;
+    }
+    field.publishedText = text;
+    field.publishedCursor = offset;
+    field.publishedBytes = [text dataUsingEncoding:NSUTF8StringEncoding];
+    *len = field.publishedBytes.length;
+    *cursor = offset;
+    return *len ? field.publishedBytes.bytes : "";
 }
 
 - (void)keyboardChanged:(__unused NSNotification *)note {
@@ -269,6 +423,20 @@ void hk_use_hardware_vertical_arrows(UIViewController *controller);
 
 void hk_touch_set_text_entry(int32_t active) {
     [hk_touch_area setTextEntryActive:active != 0];
+}
+
+int32_t hk_touch_set_field(const uint8_t *label, size_t labelLen, const uint8_t *text, size_t len,
+                           size_t cursor, int32_t readyLines) {
+    if (!text) {
+        return [hk_touch_area setFieldLabel:nil text:nil cursor:0 readyLines:NO];
+    }
+    NSString *name = [[NSString alloc] initWithBytes:label length:labelLen encoding:NSUTF8StringEncoding];
+    NSString *value = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding];
+    return [hk_touch_area setFieldLabel:name text:value cursor:cursor readyLines:readyLines != 0];
+}
+
+const char *hk_touch_take_field_edit(size_t *len, size_t *cursor) {
+    return [hk_touch_area takeFieldEdit:len cursor:cursor];
 }
 
 // Lay the touch area over SDL's view. `label` is what VoiceOver calls it:

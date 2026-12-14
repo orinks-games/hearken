@@ -463,15 +463,22 @@ impl<G: Game> App<G> {
         shell: &mut dyn Shell,
         mut before: impl FnMut(&mut Self, &mut Vec<InputEvent>, f64) -> f64,
     ) {
+        self.sync_text_input(shell);
         while self.ctx.running {
             let mut events = shell.poll();
+            if let (Some((text, cursor)), Some(top)) =
+                (shell.take_native_text_edit(), self.states.last_mut())
+            {
+                top.apply_native_text_edit(&mut self.ctx, &text, cursor);
+            }
             let dt = shell.frame();
             let dt = before(self, &mut events, dt);
             self.step(events, dt);
-            // A phone raises its on-screen keyboard only for a text field.
-            shell.set_text_input(self.states.last().is_some_and(|s| s.takes_text()));
+            self.sync_text_input(shell);
             shell.render_scene(&self.visual_scene());
         }
+        shell.set_native_text_field(None);
+        shell.set_text_input(false);
         G::on_exit(&mut self.ctx);
         // Away at once, rather than after the pulse's two minutes.
         #[cfg(feature = "online")]
@@ -495,6 +502,17 @@ impl<G: Game> App<G> {
         self.ctx.speech.shutdown_pumping(&mut || {
             let _ = shell.poll();
         });
+    }
+
+    fn sync_text_input(&self, shell: &mut dyn Shell) {
+        let top = self.states.last();
+        let field = if shell.wants_native_text_field() {
+            top.and_then(|s| s.native_text_field())
+        } else {
+            None
+        };
+        let native = shell.set_native_text_field(field);
+        shell.set_text_input(!native && top.is_some_and(|s| s.takes_text()));
     }
 
     /// Capture only the active screen: covered screens cannot leak information.

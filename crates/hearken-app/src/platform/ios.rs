@@ -9,6 +9,15 @@ use crate::touch::{Direction, Haptic};
 extern "C" {
     fn hk_touch_install(label: *const c_char) -> i32;
     fn hk_touch_set_text_entry(active: i32);
+    fn hk_touch_set_field(
+        label: *const u8,
+        label_len: usize,
+        text: *const u8,
+        len: usize,
+        cursor: usize,
+        ready_lines: i32,
+    ) -> i32;
+    fn hk_touch_take_field_edit(len: *mut usize, cursor: *mut usize) -> *const u8;
     fn hk_touch_next() -> i32;
     fn hk_touch_haptic(kind: i32);
     fn hk_keyboard_connected() -> i32;
@@ -63,6 +72,38 @@ pub(super) fn install(title: &str) {
 pub(super) fn set_text_entry(active: bool) {
     // SAFETY: called by the SDL shell on the main thread, with no pointers.
     unsafe { hk_touch_set_text_entry(i32::from(active)) };
+}
+
+pub(crate) fn set_native_text_field(field: Option<&crate::shell::NativeTextField>) -> bool {
+    // SAFETY: called on the SDL app thread; UIKit copies the strings during this call.
+    unsafe {
+        match field {
+            Some(field) => {
+                hk_touch_set_field(
+                    field.label.as_ptr(),
+                    field.label.len(),
+                    field.text.as_ptr(),
+                    field.text.len(),
+                    field.cursor,
+                    i32::from(field.ready_lines),
+                ) != 0
+            }
+            None => hk_touch_set_field(std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) != 0,
+        }
+    }
+}
+
+pub(crate) fn take_native_text_edit() -> Option<(String, usize)> {
+    let (mut len, mut cursor) = (0, 0);
+    // SAFETY: UIKit keeps the bytes alive until the next field call on this thread.
+    unsafe {
+        let bytes = hk_touch_take_field_edit(&mut len, &mut cursor);
+        if bytes.is_null() {
+            return None;
+        }
+        let text = std::str::from_utf8(std::slice::from_raw_parts(bytes, len)).ok()?;
+        Some((text.to_owned(), cursor))
+    }
 }
 
 pub(super) fn poll() -> Vec<NativeEvent> {

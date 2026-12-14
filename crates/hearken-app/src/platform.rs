@@ -14,7 +14,7 @@ use crate::touch::Haptic;
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(target_os = "ios")]
-mod ios;
+pub(crate) mod ios;
 
 #[cfg(target_os = "android")]
 use android as native;

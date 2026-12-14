@@ -77,6 +77,10 @@ pub trait State<G: Game> {
     fn takes_text(&self) -> bool {
         false
     }
+    fn native_text_field(&self) -> Option<crate::shell::NativeTextField> {
+        None
+    }
+    fn apply_native_text_edit(&mut self, _ctx: &mut Ctx<G>, _text: &str, _cursor: usize) {}
     /// An event from the game's rules, after `Game::observe`.
     fn on_event(&mut self, _ctx: &mut Ctx<G>, _event: &G::Event) {}
     /// Once per frame, top screen only.

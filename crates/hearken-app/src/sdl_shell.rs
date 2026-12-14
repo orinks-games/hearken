@@ -29,6 +29,8 @@ pub struct SdlShell {
     touch: crate::touch::Recognizer,
     /// Whether the on-screen keyboard is up (phones only).
     text_input: bool,
+    #[cfg(target_os = "ios")]
+    native_text_field: bool,
     /// Whether the app is in the background, so each change is reported
     /// once however many ways the system says it.
     paused: bool,
@@ -104,6 +106,8 @@ impl SdlShell {
             timer,
             touch: crate::touch::Recognizer::new(),
             text_input: false,
+            #[cfg(target_os = "ios")]
+            native_text_field: false,
             paused: false,
             #[cfg(feature = "visuals")]
             display: crate::visuals::Renderer::default(),
@@ -169,6 +173,13 @@ impl Shell for SdlShell {
         }
         let fingers = self.read_fingers(&events);
         let mut out = translate_events(events);
+        #[cfg(target_os = "ios")]
+        if self.native_text_field {
+            out.retain(|event| match event {
+                InputEvent::KeyDown { key, .. } => matches!(key, Key::F1 | Key::F2),
+                _ => true,
+            });
+        }
         out.extend(fingers);
         out.extend(
             crate::platform::poll()
@@ -191,6 +202,31 @@ impl Shell for SdlShell {
             self.video.text_input().stop();
             crate::platform::set_text_entry(false);
         }
+    }
+
+    #[cfg(target_os = "ios")]
+    fn wants_native_text_field(&self) -> bool {
+        crate::platform::touch_screen_reader()
+    }
+
+    #[cfg(target_os = "ios")]
+    fn set_native_text_field(&mut self, field: Option<crate::shell::NativeTextField>) -> bool {
+        if field.is_none() && !self.native_text_field {
+            return false;
+        }
+        if field.is_some() && self.text_input {
+            self.set_text_input(false);
+        }
+        self.native_text_field = crate::platform::ios::set_native_text_field(field.as_ref());
+        self.native_text_field
+    }
+
+    #[cfg(target_os = "ios")]
+    fn take_native_text_edit(&mut self) -> Option<(String, usize)> {
+        if !self.native_text_field {
+            return None;
+        }
+        crate::platform::ios::take_native_text_edit()
     }
 
     fn render(&mut self, lines: &[String]) {
