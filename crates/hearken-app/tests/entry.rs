@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use common::{Probe, TestData, TestGame};
+use hearken_app::platform::NativeEvent;
 use hearken_app::screens::text_entry::INSTRUCTIONS;
 use hearken_app::screens::{TextEntryScreen, TimedMessage};
 use hearken_app::{ControllerButton, Ctx, Headless, InputEvent, Key};
@@ -28,6 +29,21 @@ fn type_text(h: &mut Headless<TestGame>, text: &str) {
     for ch in text.chars() {
         h.send(InputEvent::typed(ch));
     }
+}
+
+#[test]
+fn voiceover_character_actions_move_the_cursor_without_changing_adjustable_swipes() {
+    let (mut h, confirmed) = field();
+    type_text(&mut h, "Cay");
+    h.clear();
+    h.send(NativeEvent::Increment.input().unwrap());
+    assert_eq!(h.spoken(), ["Cay"]);
+    h.send(NativeEvent::PreviousCharacter.input().unwrap());
+    h.send(NativeEvent::PreviousCharacter.input().unwrap());
+    h.send(NativeEvent::NextCharacter.input().unwrap());
+    type_text(&mut h, "r");
+    h.press(Key::Return);
+    assert_eq!(*confirmed.borrow(), ["Cary"]);
 }
 
 #[test]

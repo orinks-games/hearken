@@ -8,7 +8,7 @@
 //! the build script), Android is `android`, and every desktop gets the
 //! do-nothing `desktop` module.
 
-use crate::input::InputEvent;
+use crate::input::{InputEvent, Key};
 use crate::touch::Haptic;
 
 #[cfg(target_os = "android")]
@@ -39,6 +39,9 @@ pub enum NativeEvent {
     /// The screen reader's swipe up and down on an adjustable element.
     Increment,
     Decrement,
+    /// VoiceOver's cursor actions on the game element during text entry.
+    PreviousCharacter,
+    NextCharacter,
     /// The screen reader's three-finger scroll, by the way the fingers
     /// moved.
     Scroll(crate::touch::Direction),
@@ -61,6 +64,8 @@ impl NativeEvent {
             // VoiceOver's swipe up is the previous item, as a flick left is.
             NativeEvent::Increment => InputEvent::gesture(Gesture::FLICK_LEFT),
             NativeEvent::Decrement => InputEvent::gesture(Gesture::FLICK_RIGHT),
+            NativeEvent::PreviousCharacter => InputEvent::key(Key::Left),
+            NativeEvent::NextCharacter => InputEvent::key(Key::Right),
             NativeEvent::Scroll(direction) => InputEvent::gesture(Gesture::flick_with(
                 3,
                 match direction {

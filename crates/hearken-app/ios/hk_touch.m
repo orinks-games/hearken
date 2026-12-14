@@ -27,6 +27,8 @@ enum {
     HK_PAUSED = 10,
     HK_RESUMED = 11,
     HK_KEYBOARD_CHANGED = 12,
+    HK_PREVIOUS_CHARACTER = 13,
+    HK_NEXT_CHARACTER = 14,
 };
 
 #define HK_QUEUE_CAPACITY 64
@@ -228,6 +230,36 @@ static __weak HKTouchView *hk_touch_area;
 
 - (void)accessibilityDecrement {
     hk_touch_push(HK_DECREMENT);
+}
+
+- (NSArray<UIAccessibilityCustomAction *> *)accessibilityCustomActions {
+    if (!_textEntryActive) {
+        return [super accessibilityCustomActions];
+    }
+    return @[
+        [[UIAccessibilityCustomAction alloc] initWithName:NSLocalizedString(@"Previous character", nil)
+                                                   target:self
+                                                 selector:@selector(previousCharacter:)],
+        [[UIAccessibilityCustomAction alloc] initWithName:NSLocalizedString(@"Next character", nil)
+                                                   target:self
+                                                 selector:@selector(nextCharacter:)],
+    ];
+}
+
+- (BOOL)previousCharacter:(__unused UIAccessibilityCustomAction *)action {
+    if (!_textEntryActive) {
+        return NO;
+    }
+    hk_touch_push(HK_PREVIOUS_CHARACTER);
+    return YES;
+}
+
+- (BOOL)nextCharacter:(__unused UIAccessibilityCustomAction *)action {
+    if (!_textEntryActive) {
+        return NO;
+    }
+    hk_touch_push(HK_NEXT_CHARACTER);
+    return YES;
 }
 
 - (BOOL)accessibilityPerformEscape {
