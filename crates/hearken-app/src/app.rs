@@ -396,8 +396,7 @@ impl<G: Game> App<G> {
             // Ctrl+Shift+V switches between the chosen built-in voice and
             // automatic selection from any screen, including when the
             // player cannot hear Settings.
-            Some(Key::V) if matches!(event, InputEvent::KeyDown { mods, .. } if mods.ctrl && mods.shift && !mods.alt) =>
-            {
+            Some(Key::V) if event.is_voice_switch() => {
                 self.ctx.toggle_builtin_voice();
                 return;
             }

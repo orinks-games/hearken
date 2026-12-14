@@ -252,6 +252,10 @@ pub enum InputEvent {
 }
 
 impl InputEvent {
+    pub(crate) fn is_voice_switch(&self) -> bool {
+        matches!(self, Self::KeyDown { key: Key::V, mods, .. } if mods.ctrl && mods.shift && !mods.alt)
+    }
+
     /// A key press without modifiers or text.
     pub fn key(key: Key) -> InputEvent {
         InputEvent::KeyDown {

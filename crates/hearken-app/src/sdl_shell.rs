@@ -31,6 +31,8 @@ pub struct SdlShell {
     text_input: bool,
     #[cfg(target_os = "ios")]
     native_text_field: bool,
+    #[cfg(target_os = "ios")]
+    native_ready_lines: bool,
     /// Whether the app is in the background, so each change is reported
     /// once however many ways the system says it.
     paused: bool,
@@ -108,6 +110,8 @@ impl SdlShell {
             text_input: false,
             #[cfg(target_os = "ios")]
             native_text_field: false,
+            #[cfg(target_os = "ios")]
+            native_ready_lines: false,
             paused: false,
             #[cfg(feature = "visuals")]
             display: crate::visuals::Renderer::default(),
@@ -175,10 +179,7 @@ impl Shell for SdlShell {
         let mut out = translate_events(events);
         #[cfg(target_os = "ios")]
         if self.native_text_field {
-            out.retain(|event| match event {
-                InputEvent::KeyDown { key, .. } => matches!(key, Key::F1 | Key::F2),
-                _ => true,
-            });
+            out.retain(|event| native_field_keeps_event(event, self.native_ready_lines));
         }
         out.extend(fingers);
         out.extend(
@@ -218,6 +219,8 @@ impl Shell for SdlShell {
             self.set_text_input(false);
         }
         self.native_text_field = crate::platform::ios::set_native_text_field(field.as_ref());
+        self.native_ready_lines = self.native_text_field
+            && field.is_some_and(|field| field.ready_lines && field.text.is_empty());
         self.native_text_field
     }
 
@@ -276,6 +279,42 @@ impl Shell for SdlShell {
         let dt = now.duration_since(self.last).as_secs_f64();
         self.last = now;
         dt.min(0.25)
+    }
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn native_field_keeps_event(event: &InputEvent, ready_lines: bool) -> bool {
+    match event {
+        InputEvent::KeyDown { key, .. } => {
+            matches!(key, Key::F1 | Key::F2)
+                || event.is_voice_switch()
+                || (ready_lines && matches!(key, Key::Up | Key::Down))
+        }
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_native_field_keeps_game_shortcuts_and_leaves_editing_to_uikit() {
+        let voice_switch = InputEvent::key_mods(
+            Key::V,
+            Mods {
+                ctrl: true,
+                ..Mods::SHIFT
+            },
+        );
+        assert!(native_field_keeps_event(&voice_switch, false));
+        assert!(native_field_keeps_event(&InputEvent::key_up(Key::V), false));
+        for key in [Key::Up, Key::Down] {
+            assert!(native_field_keeps_event(&InputEvent::key(key), true));
+            assert!(!native_field_keeps_event(&InputEvent::key(key), false));
+        }
+        assert!(!native_field_keeps_event(&InputEvent::typed('v'), true));
+        assert!(!native_field_keeps_event(&InputEvent::key(Key::Left), true));
     }
 }
 
