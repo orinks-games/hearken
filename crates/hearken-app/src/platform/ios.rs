@@ -23,6 +23,8 @@ extern "C" {
     fn hk_keyboard_connected() -> i32;
     fn hk_voiceover_running() -> i32;
     fn hk_lifecycle_install();
+    #[cfg(feature = "report")]
+    fn hk_lifecycle_observe_session(foreground_changed: extern "C" fn(i32));
     fn hk_refresh_orientations();
     fn hk_lifecycle_wake_audio() -> i32;
     fn SDL_UIKitRunApp(
@@ -140,6 +142,36 @@ pub(super) fn set_orientations(names: &str) {
 pub(super) fn wake_audio() -> bool {
     // SAFETY: asks AVAudioSession to become active; no arguments.
     unsafe { hk_lifecycle_wake_audio() != 0 }
+}
+
+#[cfg(feature = "report")]
+pub(crate) fn observe_session(session: std::sync::Weak<std::sync::Mutex<hearken_report::Session>>) {
+    use std::sync::{Mutex, Weak};
+
+    static ACTIVE: Mutex<Option<Weak<Mutex<hearken_report::Session>>>> = Mutex::new(None);
+
+    extern "C" fn foreground_changed(foreground: i32) {
+        let weak = {
+            let slot = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+            slot.clone()
+        };
+        let Some(session) = weak.and_then(|w| w.upgrade()) else {
+            return;
+        };
+        let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
+        if foreground == 0 {
+            session.pause();
+        } else {
+            session.resume();
+        }
+    }
+
+    *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
+    // SAFETY: UIKit retains the function pointer for the lifetime of this app;
+    // `hk_lifecycle_observe_session` registers its observers once via
+    // `dispatch_once` and invokes `foreground_changed` synchronously on
+    // background, termination, and foreground notifications.
+    unsafe { hk_lifecycle_observe_session(foreground_changed) };
 }
 
 thread_local! {
