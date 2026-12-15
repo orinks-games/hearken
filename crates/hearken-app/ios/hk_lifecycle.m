@@ -57,3 +57,22 @@ void hk_lifecycle_install(void) {
                         usingBlock:^(__unused NSNotification *note) { hk_touch_push(HK_RESUMED); }];
     });
 }
+
+void hk_lifecycle_observe_session(void (*foreground_changed)(int32_t)) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        [center addObserverForName:UIApplicationDidEnterBackgroundNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(__unused NSNotification *note) { foreground_changed(0); }];
+        [center addObserverForName:UIApplicationWillTerminateNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(__unused NSNotification *note) { foreground_changed(0); }];
+        [center addObserverForName:UIApplicationWillEnterForegroundNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(__unused NSNotification *note) { foreground_changed(1); }];
+    });
+}

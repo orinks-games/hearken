@@ -21,6 +21,8 @@ pub struct Session {
     file: Option<File>,
     ended_unexpectedly: bool,
     last_note: Option<String>,
+    note: String,
+    paused: bool,
 }
 
 impl Session {
@@ -35,6 +37,8 @@ impl Session {
             file: None,
             ended_unexpectedly: false,
             last_note: None,
+            note: String::new(),
+            paused: false,
         };
         if let Some(dir) = path.parent() {
             let _ = fs::create_dir_all(dir);
@@ -73,6 +77,8 @@ impl Session {
             file: marked.then_some(file),
             ended_unexpectedly,
             last_note,
+            note: String::new(),
+            paused: false,
         }
     }
 
@@ -90,9 +96,38 @@ impl Session {
     /// this run never ends: where the player is, in a few lines. Replaces
     /// the last note; call it when that changes, not every frame.
     pub fn note(&mut self, text: &str) {
+        self.note = text.trim().to_string();
+        if self.paused {
+            return;
+        }
         if let Some(file) = self.file.as_mut() {
-            if !write_mark(file, text.trim()) {
+            if !write_mark(file, &self.note) {
                 log::warn!("could not note where the game is in the session marker");
+            }
+        }
+    }
+
+    /// Clears the running mark while the app is in the background or being
+    /// closed by the OS, keeping the file handle open so [`Session::resume`]
+    /// can restore it if the app returns to the foreground.
+    pub fn pause(&mut self) {
+        self.paused = true;
+        if let Some(file) = self.file.as_mut() {
+            let _ = file.set_len(0);
+            let _ = file.sync_all();
+        }
+    }
+
+    /// Restores the running mark and its last note after [`Session::pause`]
+    /// when the app returns to the foreground.
+    pub fn resume(&mut self) {
+        if !self.paused {
+            return;
+        }
+        self.paused = false;
+        if let Some(file) = self.file.as_mut() {
+            if !write_mark(file, &self.note) {
+                log::warn!("could not restore the session marker after resume");
             }
         }
     }
@@ -191,5 +226,29 @@ mod tests {
         let session = Session::begin(&not_a_dir.join("session.running"));
         assert!(!session.ended_unexpectedly());
         session.end();
+    }
+
+    #[test]
+    fn pausing_clears_the_mark_and_resuming_restores_it_with_its_note() {
+        let (_dir, path) = marker();
+        let mut first = Session::begin(&path);
+        first.note("Game\tBelfry");
+        first.pause();
+        // Killed while backgrounded: not a crash.
+        drop(first);
+        let mut second = Session::begin(&path);
+        assert!(!second.ended_unexpectedly());
+        assert_eq!(second.last_note(), None);
+
+        // Backgrounded, noted, then returned to foreground and crashed.
+        second.note("Game\tFreewheel");
+        second.pause();
+        second.note("Game\tLiberty Lights");
+        second.resume();
+        drop(second);
+        let third = Session::begin(&path);
+        assert!(third.ended_unexpectedly());
+        assert_eq!(third.last_note(), Some("Game\tLiberty Lights"));
+        third.end();
     }
 }
