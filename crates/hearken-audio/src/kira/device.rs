@@ -481,10 +481,34 @@ impl Drop for ReturnOnDrop {
     }
 }
 
+/// Returns the system's default output device.
+///
+/// On Windows, cpal 0.18's `default_output_device()` returns a virtual
+/// default-device handle that activates through `ActivateAudioInterfaceAsync`
+/// on the Windows thread pool and registers an `IMMNotificationClient`
+/// callback that initializes pool threads as STA (`RustAudio/cpal#1402`). When
+/// any other thread in the process uses MTA (such as Media Foundation or
+/// XAudio2), later default-device activations fail with `RPC_E_CHANGED_MODE`.
+/// Resolving the default endpoint to its concrete `IMMDevice` from
+/// `output_devices()` activates directly on the calling thread and avoids both
+/// the notification callback and `ActivateAudioInterfaceAsync`; `follow_default`
+/// already tracks default-device changes.
+fn default_output_device() -> Option<Device> {
+    let host = cpal::default_host();
+    let default = host.default_output_device()?;
+    #[cfg(target_os = "windows")]
+    if let Ok(default_id) = default.id() {
+        if let Ok(mut devices) = host.output_devices() {
+            if let Some(specific) = devices.find(|d| d.id().ok().as_ref() == Some(&default_id)) {
+                return Some(specific);
+            }
+        }
+    }
+    Some(default)
+}
+
 fn default_device() -> Result<(Device, StreamConfig), DeviceError> {
-    let device = cpal::default_host()
-        .default_output_device()
-        .ok_or(DeviceError::NoDevice)?;
+    let device = default_output_device().ok_or(DeviceError::NoDevice)?;
     let config = device.default_output_config()?.config();
     Ok((device, config))
 }

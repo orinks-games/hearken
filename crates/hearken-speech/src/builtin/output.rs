@@ -41,6 +41,7 @@ pub fn wake_output() {
 struct Output {
     /// Held only: dropping it closes the stream.
     _stream: cpal::Stream,
+    device_id: Option<String>,
     rate: u32,
     /// Set by an error that says the device is gone.
     lost: Arc<AtomicBool>,
@@ -85,6 +86,14 @@ fn run(shared: &Arc<Shared>, mut out: Output) {
             continue;
         }
         let lost = out.lost.load(Ordering::Acquire);
+        // On macOS, polling the default device can crackle the running stream
+        // (tesselode/kira#38), so leave default-device tracking off there.
+        let default_changed = !cfg!(target_os = "macos")
+            && out
+                .device_id
+                .as_deref()
+                .zip(default_device_id())
+                .is_some_and(|(current, default)| current != default);
         // The callbacks first, then the errors: a suspect error is judged by
         // the next check, not cleared by callbacks that ran before it.
         let verdict = stall.next(Event::Check {
@@ -99,10 +108,10 @@ fn run(shared: &Arc<Shared>, mut out: Output) {
             stall.next(Event::Woken);
         }
         match verdict {
-            Verdict::Keep if !lost => continue,
+            Verdict::Keep if !lost && !default_changed => continue,
             Verdict::Resumed => {
                 log::info!("Built-in voice: sound is playing again");
-                if !lost {
+                if !lost && !default_changed {
                     continue;
                 }
             }
@@ -110,6 +119,9 @@ fn run(shared: &Arc<Shared>, mut out: Output) {
                 log::warn!("Built-in voice: the sound device stopped taking sound; reopening it");
             }
             Verdict::Keep | Verdict::Reopen => {}
+        }
+        if default_changed && !lost {
+            log::info!("Built-in voice: the default sound device changed");
         }
         drop(out);
         shared.output_ok.store(false, Ordering::Release);
@@ -163,10 +175,40 @@ fn keep(shared: &Shared, out: &Output, announce: bool) {
     }
 }
 
+/// Returns the system's default output device.
+///
+/// On Windows, cpal 0.18's `default_output_device()` returns a virtual
+/// default-device handle that activates through `ActivateAudioInterfaceAsync`
+/// on the Windows thread pool and registers an `IMMNotificationClient`
+/// callback that initializes pool threads as STA (`RustAudio/cpal#1402`). When
+/// any other thread in the process uses MTA (such as Media Foundation or
+/// XAudio2), later default-device activations fail with `RPC_E_CHANGED_MODE`.
+/// Resolving the default endpoint to its concrete `IMMDevice` from
+/// `output_devices()` activates directly on the calling thread and avoids both
+/// the notification callback and `ActivateAudioInterfaceAsync`; `run` polls
+/// `default_device_id()` to follow default-device changes.
+fn default_output_device() -> Option<cpal::Device> {
+    let host = cpal::default_host();
+    let default = host.default_output_device()?;
+    #[cfg(target_os = "windows")]
+    if let Ok(default_id) = default.id() {
+        if let Ok(mut devices) = host.output_devices() {
+            if let Some(specific) = devices.find(|d| d.id().ok().as_ref() == Some(&default_id)) {
+                return Some(specific);
+            }
+        }
+    }
+    Some(default)
+}
+
+fn default_device_id() -> Option<String> {
+    let device = cpal::default_host().default_output_device()?;
+    device.id().ok().map(|id| id.to_string())
+}
+
 fn build(shared: &Arc<Shared>) -> Result<Output, String> {
-    let device = cpal::default_host()
-        .default_output_device()
-        .ok_or_else(|| "no sound device".to_string())?;
+    let device = default_output_device().ok_or_else(|| "no sound device".to_string())?;
+    let device_id = device.id().ok().map(|id| id.to_string());
     let config = device
         .default_output_config()
         .map_err(|err| format!("no output format: {err}"))?
@@ -222,6 +264,7 @@ fn build(shared: &Arc<Shared>) -> Result<Output, String> {
         .map_err(|err| err.to_string())?;
     Ok(Output {
         _stream: stream,
+        device_id,
         rate,
         lost,
         suspect,
