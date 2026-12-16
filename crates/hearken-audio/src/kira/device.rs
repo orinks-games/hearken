@@ -149,7 +149,7 @@ impl Backend for DeviceBackend {
         };
         let mut watcher = Watcher {
             output: Output::Idle(renderer),
-            device_id: device_id(&device),
+            device_id: device_key(&device),
             sample_rate: config.sample_rate,
             failed_opens: 0,
             health: Health::default(),
@@ -157,7 +157,7 @@ impl Backend for DeviceBackend {
         };
         // The first open reports its error to the caller, as Kira's does, so
         // a machine with no working device starts silent with the notice.
-        watcher.open(&device, config)?;
+        watcher.open(device, config)?;
         let stop = Arc::clone(&self.stop);
         std::thread::Builder::new()
             .name("audio-device".to_string())
@@ -182,6 +182,7 @@ enum Output {
     /// No stream; the renderer waits for a device.
     Idle(Renderer),
     Running {
+        device: Device,
         stream: Stream,
         renderer_back: Consumer<Renderer>,
         errors: Consumer<cpal::Error>,
@@ -272,21 +273,34 @@ impl Watcher {
         if cfg!(target_os = "macos") {
             return;
         }
+        let Some(default) = cpal::default_host().default_output_device() else {
+            return;
+        };
+        let device_changed = device_key(&default) != self.device_id;
+        if !device_changed {
+            let Output::Running { device, .. } = &self.output else {
+                return;
+            };
+            let Ok(config) = device.default_output_config() else {
+                return;
+            };
+            if config.sample_rate() == self.sample_rate {
+                return;
+            }
+        }
         let Ok((device, config)) = default_device() else {
             return;
         };
-        if device_id(&device) != self.device_id || config.sample_rate != self.sample_rate {
-            log::info!("audio: the default sound device changed");
-            self.close();
-            if let Err(e) = self.open(&device, config) {
-                self.note_failed_open(&e);
-            }
+        log::info!("audio: the default sound device changed");
+        self.close();
+        if let Err(e) = self.open(device, config) {
+            self.note_failed_open(&e);
         }
     }
 
     /// Tries the default device again after a disconnect or a failed open.
     fn reopen(&mut self) {
-        let opened = default_device().and_then(|(device, config)| self.open(&device, config));
+        let opened = default_device().and_then(|(device, config)| self.open(device, config));
         match opened {
             Ok(()) => {
                 if self.failed_opens > 0 {
@@ -310,7 +324,7 @@ impl Watcher {
 
     /// Starts a stream on `device`. Only from `Idle`; on failure the
     /// renderer stays idle for the next try.
-    fn open(&mut self, device: &Device, config: StreamConfig) -> Result<(), DeviceError> {
+    fn open(&mut self, device: Device, config: StreamConfig) -> Result<(), DeviceError> {
         let mut renderer = match std::mem::replace(&mut self.output, Output::Moving) {
             Output::Idle(renderer) => renderer,
             other => {
@@ -324,7 +338,7 @@ impl Watcher {
             renderer.on_change_sample_rate(config.sample_rate);
             self.sample_rate = config.sample_rate;
         }
-        self.device_id = device_id(device);
+        self.device_id = device_key(&device);
         let (renderer, renderer_back) = ReturnOnDrop::new(renderer);
         let (mut error_tx, errors) = RingBuffer::new(ERROR_RING);
         let beats = Arc::new(AtomicU64::new(0));
@@ -367,6 +381,7 @@ impl Watcher {
                 }
                 self.health.next(Event::Opened);
                 self.output = Output::Running {
+                    device,
                     stream,
                     renderer_back,
                     errors,
@@ -481,17 +496,83 @@ impl Drop for ReturnOnDrop {
     }
 }
 
+/// Returns the system's default output device.
+///
+/// On Windows, cpal 0.18's `default_output_device()` returns a virtual
+/// default-device handle that activates through `ActivateAudioInterfaceAsync`
+/// on the Windows thread pool and registers an `IMMNotificationClient`
+/// callback that initializes pool threads as STA (`RustAudio/cpal#1402`). When
+/// any other thread in the process uses MTA (such as Media Foundation or
+/// XAudio2), later default-device activations fail with `RPC_E_CHANGED_MODE`.
+/// Resolving the default endpoint to its concrete `IMMDevice` from
+/// `output_devices()` activates directly on the calling thread and avoids both
+/// the notification callback and `ActivateAudioInterfaceAsync`; `follow_default`
+/// already tracks default-device changes.
+fn default_output_device() -> Option<Device> {
+    let host = cpal::default_host();
+    let default = host.default_output_device()?;
+    #[cfg(target_os = "windows")]
+    if let Ok(devices) = host.output_devices() {
+        // Prefer matching by description name first because cpal 0.18.2's
+        // WASAPI `Device::id()` leaks the `PWSTR` returned by `IMMDevice::GetId`.
+        // Fall back to `id()` only when multiple output devices share a name.
+        if let Ok(default_desc) = default.description() {
+            let default_name = default_desc.name();
+            let mut matches: Vec<Device> = devices
+                .filter(|d| {
+                    d.description()
+                        .is_ok_and(|desc| desc.name() == default_name)
+                })
+                .collect();
+            if matches.len() == 1 {
+                return matches.pop();
+            }
+            if matches.len() > 1 {
+                if let Ok(default_id) = default.id() {
+                    if let Some(specific) = matches
+                        .into_iter()
+                        .find(|d| d.id().ok().as_ref() == Some(&default_id))
+                    {
+                        return Some(specific);
+                    }
+                }
+            }
+        } else if let Ok(default_id) = default.id() {
+            if let Some(specific) = devices
+                .into_iter()
+                .find(|d| d.id().ok().as_ref() == Some(&default_id))
+            {
+                return Some(specific);
+            }
+        }
+    }
+    Some(default)
+}
+
 fn default_device() -> Result<(Device, StreamConfig), DeviceError> {
-    let device = cpal::default_host()
-        .default_output_device()
-        .ok_or(DeviceError::NoDevice)?;
+    let device = default_output_device().ok_or(DeviceError::NoDevice)?;
     let config = device.default_output_config()?.config();
     Ok((device, config))
 }
 
-fn device_id(device: &Device) -> String {
-    device
-        .id()
-        .map(|id| id.to_string())
-        .unwrap_or_else(|_| "unknown device".to_string())
+/// Identifies a device for default-change polling.
+///
+/// On Windows, uses `description().name()` instead of `id()` because cpal
+/// 0.18.2's WASAPI `Device::id()` never frees the `PWSTR` from
+/// `IMMDevice::GetId`, which would leak on every poll tick.
+fn device_key(device: &Device) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        device
+            .description()
+            .map(|d| d.name().to_string())
+            .unwrap_or_else(|_| "unknown device".to_string())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        device
+            .id()
+            .map(|id| id.to_string())
+            .unwrap_or_else(|_| "unknown device".to_string())
+    }
 }
