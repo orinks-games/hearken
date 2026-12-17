@@ -85,8 +85,11 @@ sdl2 = { workspace = true, features = ["bundled", "static-link"] }
 [target.'cfg(target_os = "ios")'.dependencies]
 sdl2 = { workspace = true, features = ["bundled", "static-link"] }
 
+# Android compiles SDL2 from source as its own libSDL2.so rather than static:
+# SDL's Java activity reaches SDL through JNI symbols, and sdl2-sys's static
+# Android branch emits -lhidapi which does not exist as a linkable library.
 [target.'cfg(target_os = "android")'.dependencies]
-sdl2 = { workspace = true, features = ["bundled", "static-link"] }
+sdl2 = { workspace = true, features = ["bundled"] }
 
 [build-dependencies]
 cc = "1"
