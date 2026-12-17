@@ -275,15 +275,22 @@ fn open_output(shared: Arc<Shared>) -> bool {
         .name("speech-pan-output".into())
         .spawn(move || {
             let out = match build(&shared) {
-                Ok(out) => out,
+                Ok(out) => {
+                    keep(&shared, &out, true);
+                    let _ = tx.send(true);
+                    out
+                }
                 Err(err) => {
-                    log::warn!("Panned speech: could not open the sound device ({err})");
+                    log::warn!(
+                        "Panned speech: could not open the sound device, will keep trying ({err})"
+                    );
                     let _ = tx.send(false);
-                    return;
+                    let Some(out) = reopen(&shared, true) else {
+                        return;
+                    };
+                    out
                 }
             };
-            keep(&shared, &out, true);
-            let _ = tx.send(true);
             run(&shared, out);
         });
     if spawned.is_err() {
