@@ -531,7 +531,7 @@ impl SpeechSink for CaptureSpeech {
     }
 
     fn event_supports_pan(&self) -> bool {
-        self.profile.event_supports_pan
+        self.has_separate_event_voice() && self.profile.event_supports_pan
     }
 
     fn set_event_pan(&mut self, pan: f64) {

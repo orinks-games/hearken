@@ -531,7 +531,6 @@ impl SpeechSink for Speech {
     fn event_supports_pan(&self) -> bool {
         self.event_backend
             .as_ref()
-            .or(self.backend.as_ref())
             .is_some_and(|backend| backend.features().supports_speak_to_memory)
     }
 
@@ -735,25 +734,6 @@ impl SpeechSink for Speech {
             return;
         }
         let Some(backend) = self.event_backend.as_mut() else {
-            if self.event_pan != 0.0
-                && self
-                    .backend
-                    .as_ref()
-                    .is_some_and(|b| b.features().supports_speak_to_memory)
-            {
-                if let Some(main_backend) = self.backend.as_mut() {
-                    if Self::speak_panned(
-                        main_backend.as_mut(),
-                        &mut self.panned_player,
-                        self.event_pan,
-                        text,
-                        interrupt,
-                    ) {
-                        stream_player_speech(&self.env.stream_transcript, text);
-                        return;
-                    }
-                }
-            }
             if interrupt {
                 if let Some(player) = self.panned_player.as_ref() {
                     player.stop();
@@ -895,8 +875,7 @@ impl SpeechSink for Speech {
             return false;
         }
         if feature == PreviewFeature::EventPan {
-            let voice = self.event_backend.as_mut().or(self.backend.as_mut());
-            let Some(backend) = voice else {
+            let Some(backend) = self.event_backend.as_mut() else {
                 return false;
             };
             if !backend.features().supports_speak_to_memory {
