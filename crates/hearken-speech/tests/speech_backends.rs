@@ -1229,3 +1229,111 @@ fn apply_speech_settings_keeps_an_event_voice_that_is_the_main_voice() {
     assert!(!s.has_separate_event_voice());
     assert_eq!(settings.event_backend, "SAPI");
 }
+
+#[test]
+fn event_pan_routes_only_event_speech_through_speak_to_memory_when_off_center() {
+    let pannable = VoiceFeatures {
+        supports_speak_to_memory: true,
+        ..ADJUSTABLE
+    };
+    let nvda = FakeVoice::new("NVDA", 100, SPEAKING);
+    let sapi = FakeVoice::new("SAPI", 97, pannable);
+    let ctx = FakeRegistry::new(vec![nvda.clone(), sapi.clone()]);
+    let mut s = Speech::with_registry(Box::new(ctx), None);
+    s.set_panned_player(hearken_speech::pan::PannedPlayer::offline(16_000));
+
+    assert!(s.event_supports_pan());
+
+    // Center (0.0) stays on direct speak() and does not call speak_to_memory.
+    s.set_event_pan(0.0);
+    s.say_event("Center callout", false);
+    assert_eq!(sapi.spoken(), vec![("Center callout".to_string(), false)]);
+    assert!(sapi.state().spoken_to_memory.is_empty());
+
+    // Pan left (-1.0): event speech synthesizes to memory and pans hard left,
+    // while main speech still goes directly to NVDA.
+    s.set_event_pan(-1.0);
+    s.say("Menu item", true);
+    s.say_event("Curve ahead", true);
+    assert_eq!(nvda.spoken(), vec![("Menu item".to_string(), true)]);
+    assert_eq!(sapi.state().spoken_to_memory, vec!["Curve ahead"]);
+    let left_frames = s.panned_player().unwrap().take_frames();
+    assert_eq!(left_frames.len(), 4);
+    assert!(left_frames
+        .iter()
+        .all(|[l, r]| (*l - 0.5).abs() < 1e-5 && r.abs() < 1e-5));
+
+    // Pan right (+1.0): frames go exclusively to the right channel.
+    s.set_event_pan(1.0);
+    s.say_event("Scale open", false);
+    let right_frames = s.panned_player().unwrap().take_frames();
+    assert_eq!(right_frames.len(), 4);
+    assert!(right_frames
+        .iter()
+        .all(|[l, r]| l.abs() < 1e-5 && (*r - 0.5).abs() < 1e-5));
+}
+
+#[test]
+fn event_pan_falls_back_to_direct_speak_when_speak_to_memory_fails() {
+    let pannable = VoiceFeatures {
+        supports_speak_to_memory: true,
+        ..ADJUSTABLE
+    };
+    let nvda = FakeVoice::new("NVDA", 100, SPEAKING);
+    let sapi = FakeVoice::new("SAPI", 97, pannable);
+    sapi.state_mut().fail_speak_to_memory = true;
+    let ctx = FakeRegistry::new(vec![nvda, sapi.clone()]);
+    let mut s = Speech::with_registry(Box::new(ctx), None);
+    s.set_panned_player(hearken_speech::pan::PannedPlayer::offline(16_000));
+
+    s.set_event_pan(-0.6);
+    s.say_event("Fallback event", false);
+    assert_eq!(sapi.spoken(), vec![("Fallback event".to_string(), false)]);
+}
+
+#[test]
+fn event_pan_stop_and_voice_report_track_panned_playback() {
+    let pannable = VoiceFeatures {
+        supports_speak_to_memory: true,
+        ..ADJUSTABLE
+    };
+    let nvda = FakeVoice::new("NVDA", 100, SPEAKING);
+    let sapi = FakeVoice::new("SAPI", 97, pannable);
+    sapi.set_speaking_report(Some(false));
+    let ctx = FakeRegistry::new(vec![nvda, sapi]);
+    let mut s = Speech::with_registry(Box::new(ctx), None);
+    s.set_panned_player(hearken_speech::pan::PannedPlayer::offline(16_000));
+
+    s.set_event_pan(0.5);
+    s.say_event("Approaching exit", false);
+    assert_eq!(s.event_voice_report().map(|r| r.speaking), Some(true));
+
+    s.stop_event();
+    assert_eq!(s.event_voice_report().map(|r| r.speaking), Some(false));
+}
+
+#[test]
+fn event_pan_preview_speaks_panned_and_reports_unsupported_when_unavailable() {
+    let pannable = VoiceFeatures {
+        supports_speak_to_memory: true,
+        ..ADJUSTABLE
+    };
+    let nvda = FakeVoice::new("NVDA", 100, SPEAKING);
+    let sapi = FakeVoice::new("SAPI", 97, pannable);
+    let ctx = FakeRegistry::new(vec![nvda.clone(), sapi.clone()]);
+    let mut s = Speech::with_registry(Box::new(ctx), None);
+    s.set_panned_player(hearken_speech::pan::PannedPlayer::offline(16_000));
+
+    s.set_event_pan(-1.0);
+    assert!(s.say_adjustment_preview("event_speech_pan", "Left 100 percent", true));
+    assert_eq!(sapi.state().spoken_to_memory, vec!["Left 100 percent"]);
+    let frames = s.panned_player().unwrap().take_frames();
+    assert!(frames.iter().all(|[l, r]| *l > 0.4 && r.abs() < 1e-5));
+
+    // When the active event voice does not support speak_to_memory, preview returns false.
+    let plain_sapi = FakeVoice::new("SAPI", 97, ADJUSTABLE);
+    let ctx2 = FakeRegistry::new(vec![nvda, plain_sapi]);
+    let mut s2 = Speech::with_registry(Box::new(ctx2), None);
+    assert!(!s2.event_supports_pan());
+    assert!(!s2.say_adjustment_preview("event_speech_pan", "Center", true));
+}

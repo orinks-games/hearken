@@ -68,6 +68,7 @@ pub mod capture;
 pub mod fakes;
 pub mod live;
 pub mod pacer;
+pub mod pan;
 pub mod projection;
 pub mod spoken;
 pub mod threaded;
@@ -153,11 +154,12 @@ pub const UIA_LAST_RESORT_PRIORITY: i32 = -1;
 
 /// Settings keys whose preview speaks through the voice that setting adjusts,
 /// paired with the backend feature that voice must support.
-pub const PREVIEW_FEATURES: [(&str, PreviewFeature); 4] = [
+pub const PREVIEW_FEATURES: [(&str, PreviewFeature); 5] = [
     ("speech_rate", PreviewFeature::Rate),
     ("speech_pitch", PreviewFeature::Pitch),
     ("speech_volume", PreviewFeature::Volume),
     ("speech_voice", PreviewFeature::Voice),
+    ("event_speech_pan", PreviewFeature::EventPan),
 ];
 
 /// The backend capability a settings preview needs, one per adjustable
@@ -168,6 +170,7 @@ pub enum PreviewFeature {
     Pitch,
     Volume,
     Voice,
+    EventPan,
 }
 
 impl PreviewFeature {
@@ -187,6 +190,7 @@ impl PreviewFeature {
             PreviewFeature::Pitch => features.supports_set_pitch,
             PreviewFeature::Volume => features.supports_set_volume,
             PreviewFeature::Voice => features.supports_set_voice,
+            PreviewFeature::EventPan => features.supports_speak_to_memory,
         }
     }
 }
@@ -258,6 +262,17 @@ pub trait SpeechSink {
 
     /// Whether the dedicated event voice honors the in-game rate setting.
     fn event_supports_rate(&self) -> bool;
+
+    /// Whether the driving event voice supports stereo panning (`-1.0..=1.0`).
+    fn event_supports_pan(&self) -> bool {
+        false
+    }
+
+    /// Set stereo pan for the driving event voice (`-1.0` = hard left,
+    /// `0.0` = center, `+1.0` = hard right).
+    fn set_event_pan(&mut self, pan: f64) {
+        let _ = pan;
+    }
 
     /// Usable backends that can serve as a separate event voice (the
     /// controllable software voices other than the main one), in registry
@@ -422,6 +437,8 @@ pub struct SpeechSettings {
     pub pitch: f64,
     /// 0.0 to 1.0.
     pub volume: f64,
+    /// Stereo pan for the driving event voice, -1.0 (left) to 1.0 (right).
+    pub event_pan: f64,
     /// An installed voice's name; empty for the voice's default.
     pub voice: String,
     /// Send every line to the braille display and speak nothing.
@@ -443,6 +460,7 @@ impl Default for SpeechSettings {
             rate: 0.5,
             pitch: 0.5,
             volume: 1.0,
+            event_pan: 0.0,
             voice: String::new(),
             braille_only: false,
             verbosity: String::new(),
@@ -508,5 +526,6 @@ pub fn apply_speech_settings(sink: &mut dyn SpeechSink, settings: &mut SpeechSet
         Some(settings.volume),
         voice.as_deref(),
     );
+    sink.set_event_pan(settings.event_pan);
     sink.set_braille_only(settings.braille_only);
 }
