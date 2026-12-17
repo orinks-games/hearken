@@ -118,6 +118,7 @@ enum Command {
     SelectEventBackend(Option<String>),
     SelectMainBackend(Option<String>),
     SetBrailleOnly(bool),
+    SetEventPan(f64),
     Preview {
         setting: String,
         text: String,
@@ -170,6 +171,7 @@ struct Snapshot {
     supports_pitch: bool,
     supports_volume: bool,
     event_supports_rate: bool,
+    event_supports_pan: bool,
     supports_braille: bool,
     event_backend_options: Vec<String>,
     main_backend_options: Vec<String>,
@@ -242,6 +244,7 @@ fn publish(
         supports_pitch: query!(abandoned, inner.supports_pitch()),
         supports_volume: query!(abandoned, inner.supports_volume()),
         event_supports_rate: query!(abandoned, inner.event_supports_rate()),
+        event_supports_pan: query!(abandoned, inner.event_supports_pan()),
         supports_braille: query!(abandoned, inner.supports_braille()),
         event_backend_options: query!(abandoned, inner.event_backend_options()),
         main_backend_options: query!(abandoned, inner.main_backend_options()),
@@ -268,6 +271,7 @@ fn publish_status(
     let supports_pitch = query!(abandoned, inner.supports_pitch());
     let supports_volume = query!(abandoned, inner.supports_volume());
     let event_supports_rate = query!(abandoned, inner.event_supports_rate());
+    let event_supports_pan = query!(abandoned, inner.event_supports_pan());
     let supports_braille = query!(abandoned, inner.supports_braille());
     let mut current = snapshot.lock().expect("speech snapshot lock");
     current.available = available;
@@ -278,6 +282,7 @@ fn publish_status(
     current.supports_pitch = supports_pitch;
     current.supports_volume = supports_volume;
     current.event_supports_rate = event_supports_rate;
+    current.event_supports_pan = event_supports_pan;
     current.supports_braille = supports_braille;
     true
 }
@@ -346,6 +351,7 @@ struct Replay {
     event_pref: Option<Option<String>>,
     configure: Option<ConfigureArgs>,
     braille_only: Option<bool>,
+    event_pan: Option<f64>,
 }
 
 /// A [`SpeechSink`] whose Prism lives on a worker thread.
@@ -610,6 +616,7 @@ impl ThreadedSpeech {
                                 worker_applied.fetch_add(1, Ordering::Release);
                             }
                             Command::SetBrailleOnly(on) => call!(inner.set_braille_only(on)),
+                            Command::SetEventPan(pan) => call!(inner.set_event_pan(pan)),
                             Command::Preview {
                                 setting,
                                 text,
@@ -730,6 +737,9 @@ impl ThreadedSpeech {
         }
         if let Some(on) = self.replay.braille_only {
             self.send_lossy(Command::SetBrailleOnly(on));
+        }
+        if let Some(pan) = self.replay.event_pan {
+            self.send_lossy(Command::SetEventPan(pan));
         }
         self.send_lossy(Command::ReplayComplete);
     }
@@ -957,6 +967,15 @@ impl SpeechSink for ThreadedSpeech {
 
     fn event_supports_rate(&self) -> bool {
         self.snapshot().event_supports_rate
+    }
+
+    fn event_supports_pan(&self) -> bool {
+        self.snapshot().event_supports_pan
+    }
+
+    fn set_event_pan(&mut self, pan: f64) {
+        self.replay.event_pan = Some(pan);
+        self.send_lossy(Command::SetEventPan(pan));
     }
 
     fn event_backend_options(&self) -> Vec<String> {

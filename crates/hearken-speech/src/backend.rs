@@ -31,6 +31,9 @@ pub struct VoiceFeatures {
     pub is_supported_at_runtime: bool,
     pub supports_output: bool,
     pub supports_speak: bool,
+    /// Can synthesize speech to an in-memory PCM buffer (`speak_to_memory`),
+    /// which enables stereo panning of event speech.
+    pub supports_speak_to_memory: bool,
     /// Can put text on a braille display by itself (NVDA and JAWS; a
     /// software voice such as SAPI cannot).
     pub supports_braille: bool,
@@ -50,6 +53,7 @@ impl VoiceFeatures {
         is_supported_at_runtime: true,
         supports_output: true,
         supports_speak: true,
+        supports_speak_to_memory: false,
         supports_braille: false,
         supports_stop: false,
         supports_set_rate: false,
@@ -94,6 +98,7 @@ impl From<prismer::Features> for VoiceFeatures {
             is_supported_at_runtime: has(F::IS_SUPPORTED_AT_RUNTIME),
             supports_output: has(F::OUTPUT),
             supports_speak: has(F::SPEAK),
+            supports_speak_to_memory: has(F::SPEAK_TO_MEMORY),
             supports_braille: has(F::BRAILLE),
             supports_stop: has(F::STOP),
             supports_set_rate: has(F::SET_RATE),
@@ -118,6 +123,16 @@ pub trait VoiceBackend {
     fn output(&mut self, text: &str, interrupt: bool) -> Result<(), SpeechError>;
     /// Speech only.
     fn speak(&mut self, text: &str, interrupt: bool) -> Result<(), SpeechError>;
+    /// Synthesize `text` to in-memory PCM audio, invoking `on_audio` with
+    /// interleaved `f32` samples, channel count, and sample rate in Hz.
+    fn speak_to_memory(
+        &mut self,
+        text: &str,
+        on_audio: &mut (dyn FnMut(&[f32], u32, u32) + Send),
+    ) -> Result<(), SpeechError> {
+        let _ = (text, on_audio);
+        Err(prismer::Error::NotImplemented)
+    }
     /// Braille display only, no speech. Only meaningful when
     /// `features().supports_braille`; a backend without it answers `Err`.
     fn braille(&mut self, text: &str) -> Result<(), SpeechError>;
@@ -368,6 +383,19 @@ impl VoiceBackend for PrismVoice {
     fn speak(&mut self, text: &str, interrupt: bool) -> Result<(), SpeechError> {
         non_empty(text)?;
         self.backend.borrow().speak(text, interrupt)
+    }
+
+    fn speak_to_memory(
+        &mut self,
+        text: &str,
+        on_audio: &mut (dyn FnMut(&[f32], u32, u32) + Send),
+    ) -> Result<(), SpeechError> {
+        non_empty(text)?;
+        self.backend
+            .borrow()
+            .speak_to_memory(text, |samples, channels, sample_rate| {
+                on_audio(samples, channels as u32, sample_rate as u32);
+            })
     }
 
     fn braille(&mut self, text: &str) -> Result<(), SpeechError> {
