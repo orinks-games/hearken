@@ -296,6 +296,13 @@ export function createLiveWorld({ game, store = memoryLiveStore(), now = Date.no
   }
 
   return {
+    // Refuse an excess client during HTTP upgrade. Closing a socket before
+    // its 101 response reaches the client can lose the close frame. The
+    // check in add() is still authoritative for concurrent admissions.
+    canJoin(handle) {
+      if (expire()) refresh();
+      return online.has(handle) || peers.size < maxPlayers;
+    },
     open(socket, player) {
       const removed = expire();
       if (state.advance() || removed) refresh();

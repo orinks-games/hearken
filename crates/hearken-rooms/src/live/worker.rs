@@ -109,7 +109,7 @@ async fn reconnect(request: ClientBuilder<'static>, events: Events) {
         };
         let retrying = matches!(
             error,
-            LiveError::Network | LiveError::Timeout | LiveError::QueueFull
+            LiveError::Network | LiveError::Timeout | LiveError::QueueFull | LiveError::Busy
         );
         let notice = LiveEvent::Disconnected { error, retrying };
         if events.send(notice.into()).await.is_err() || !retrying {
@@ -133,9 +133,8 @@ fn classify(error: Error) -> LiveError {
         Error::PayloadTooLong { .. } => LiveError::TooLarge,
         Error::Upgrade(upgrade::Error::DidNotSwitchProtocols(401 | 403)) => LiveError::Unauthorized,
         Error::Upgrade(upgrade::Error::DidNotSwitchProtocols(409)) => LiveError::Superseded,
-        Error::Upgrade(upgrade::Error::DidNotSwitchProtocols(429 | 500..=599)) => {
-            LiveError::Network
-        }
+        Error::Upgrade(upgrade::Error::DidNotSwitchProtocols(429)) => LiveError::Busy,
+        Error::Upgrade(upgrade::Error::DidNotSwitchProtocols(500..=599)) => LiveError::Network,
         Error::Protocol(_) | Error::Upgrade(_) => LiveError::Protocol,
         _ => LiveError::Network,
     }
@@ -152,6 +151,7 @@ async fn read(socket: &mut Socket) -> Result<LiveEvent, LiveError> {
             return Err(match u16::from(code) {
                 4001 => LiveError::Unauthorized,
                 4002 => LiveError::Protocol,
+                4008 => LiveError::Busy,
                 4009 => LiveError::Superseded,
                 _ => LiveError::Network,
             });

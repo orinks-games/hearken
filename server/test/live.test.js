@@ -262,6 +262,8 @@ test("bad input, bans, player caps and rate limits fail closed", () => {
   const world = createLiveWorld({ game: harbor, maxPlayers: 2, screen: () => false });
   const a = connect(world, ali);
   const b = connect(world, { ...lee, talk: false });
+  assert.equal(world.canJoin(ali.handle), true);
+  assert.equal(world.canJoin(jo.handle), false);
   assert.equal(connect(world, jo).closed, 4008);
   a.post(chat);
   assert.equal(a.last("error").code, "screened");

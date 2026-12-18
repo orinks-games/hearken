@@ -31,6 +31,7 @@ export function attachLive(server, { path, world, authenticate, maxPending = 32 
       const player = await authenticate(token);
       if (!player) return reject(socket, "401 Unauthorized");
       if (socket.destroyed) return;
+      if (!world.canJoin(player.handle)) return reject(socket, "429 Too Many Requests");
       sockets.handleUpgrade(req, socket, head, ws => {
         const transport = {
           send(text) {

@@ -69,6 +69,7 @@ export class HarborWorld extends DurableObject {
 
   fetch(request) {
     const player = JSON.parse(decodeURIComponent(request.headers.get("X-Hearken-Player")));
+    if (!this.world.canJoin(player.handle)) return new Response(null, { status: 429 });
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server);
     const port = transport(server);

@@ -7,9 +7,9 @@ import { WebSocket } from "ws";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 
-export function credentials() {
+export function credentials(names = ["Ali", "Lee"]) {
   const players = {};
-  const tokens = ["Ali", "Lee"].map(name => {
+  const tokens = names.map(name => {
     const token = randomBytes(32).toString("hex");
     players[createHash("sha256").update(token).digest("hex")] = {
       name, handle: randomBytes(8).toString("hex"), expires: Date.now() + 30 * 60_000, team: "harbor",

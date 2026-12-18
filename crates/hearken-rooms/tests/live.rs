@@ -252,6 +252,37 @@ async fn reconnect_abandons_the_old_queue_and_requires_fresh_channel_confirmatio
 }
 
 #[tokio::test]
+async fn a_full_world_reports_busy_then_joins_when_a_seat_opens() {
+    let (mut client, listener) = start().await;
+    let (tcp, _) = timeout(DEADLINE, listener.accept()).await.unwrap().unwrap();
+    let response =
+        b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    timeout(DEADLINE, async {
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut buffer = [0; 1024];
+            tcp.readable().await.unwrap();
+            let size = tcp.try_read(&mut buffer).unwrap();
+            assert!(size > 0 && request.len() < 8192);
+            request.extend_from_slice(&buffer[..size]);
+        }
+        tcp.writable().await.unwrap();
+        assert_eq!(tcp.try_write(response).unwrap(), response.len());
+    })
+    .await
+    .unwrap();
+    drop(tcp);
+    assert!(matches!(
+        next(&mut client).await,
+        LiveEvent::Disconnected {
+            error: LiveError::Busy,
+            retrying: true
+        }
+    ));
+    let _socket = join(&mut client, &listener).await;
+}
+
+#[tokio::test]
 async fn authenticated_close_codes_are_terminal_even_before_welcome() {
     for (code, expected) in [
         (4001_u16, LiveError::Unauthorized),
