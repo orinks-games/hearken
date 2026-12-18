@@ -12,7 +12,7 @@ use std::{fmt, thread};
 
 use tokio::sync::mpsc::{self, error::TryRecvError, error::TrySendError};
 
-pub use wire::{LiveCommand, LiveEvent, LiveModeration, LivePlayer};
+pub use wire::{FloorStatus, LiveCommand, LiveEvent, LiveModeration, LivePlayer};
 
 const EVENT_CAPACITY: usize = 128;
 const COMMAND_CAPACITY: usize = 32;
@@ -123,12 +123,16 @@ impl LiveClient {
             .ok_or(LiveError::NotConnected)?;
         match (&command, &self.tuning) {
             (
-                LiveCommand::Tune { .. } | LiveCommand::Chat { .. } | LiveCommand::Voice { .. },
+                LiveCommand::Tune { .. }
+                | LiveCommand::Chat { .. }
+                | LiveCommand::Voice { .. }
+                | LiveCommand::Claim { .. },
                 Tuning::Pending(_),
             ) => return Err(LiveError::TunePending),
-            (LiveCommand::Chat { .. } | LiveCommand::Voice { .. }, Tuning::Required) => {
-                return Err(LiveError::TuneRequired)
-            }
+            (
+                LiveCommand::Chat { .. } | LiveCommand::Voice { .. } | LiveCommand::Claim { .. },
+                Tuning::Required,
+            ) => return Err(LiveError::TuneRequired),
             _ => {}
         }
         tx.try_send(command.encode()?).map_err(|err| match err {

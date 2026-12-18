@@ -31,6 +31,13 @@ pub struct LiveModeration {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum LiveCommand {
+    /// Ask for the floor on a numbered CB channel. Match the reply by key.
+    Claim {
+        key: u32,
+    },
+    Release {
+        key: u32,
+    },
     /// Supply a unique id (1–64 letters, digits, underscores or hyphens)
     /// and the revision of the state the action is based on. The action
     /// must be a JSON object of at most 1024 bytes when serialized.
@@ -62,6 +69,10 @@ pub enum LiveCommand {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum LiveEvent {
+    Floor {
+        key: u32,
+        status: FloorStatus,
+    },
     /// A fresh session, including its initial authoritative state.
     Welcome {
         handle: String,
@@ -114,6 +125,14 @@ pub enum LiveEvent {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FloorStatus {
+    Granted,
+    Busy,
+    Expired,
+}
+
 fn encode_opus<S: Serializer>(packet: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&STANDARD.encode(packet))
 }
@@ -164,6 +183,7 @@ fn valid_chat(text: &str) -> bool {
 impl LiveCommand {
     pub(super) fn encode(&self) -> Result<String, LiveError> {
         let valid = match self {
+            Self::Claim { .. } | Self::Release { .. } => true,
             Self::Act {
                 id,
                 revision,
@@ -203,6 +223,7 @@ impl LiveEvent {
                 .all(|p| valid_handle(&p.handle) && valid_name(&p.name))
         };
         let valid = match &event {
+            Self::Floor { .. } => true,
             Self::Welcome {
                 handle,
                 channel,

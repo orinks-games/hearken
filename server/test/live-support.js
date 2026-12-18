@@ -110,6 +110,10 @@ export async function exercise(url, [first, second]) {
       person.send({ type: "tune", channel: "radio-9" });
       assert.equal((await person.read("tuned")).channel, "radio-9");
     }
+    a.send({ type: "claim", key: 1 });
+    assert.equal((await a.read("floor")).status, "granted");
+    b.send({ type: "claim", key: 2 });
+    assert.equal((await b.read("floor")).status, "busy");
     a.send({ type: "voice", seq: 7, opus: "+P/+" });
     const voice = await b.read("voice");
     assert.equal(voice.handle, me.handle);

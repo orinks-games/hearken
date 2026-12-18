@@ -7,6 +7,7 @@ import { liveState, memoryLiveStore, bytes, actionId } from "./live-state.js";
 const radio = /^radio-(?:[1-9]|[1-3][0-9]|40)$/;
 const MAX_FRAME = 8192;
 const limits = { voice: [65, 1000], chat: [6, 5000], act: [20, 1000],
+  claim: [10, 1000], release: [10, 1000],
   tune: [12, 1000], moderate: [10, 5000], ping: [5, 1000] };
 
 function allowed(peer, type, now) {
@@ -98,7 +99,7 @@ export function createLiveWorld({ game, store = memoryLiveStore(), now = Date.no
     const { player, channel, rates } = peer;
     // Only the Cloudflare hibernation adapter needs this attachment. Exclude
     // moderation lists and anything from chat, audio or authentication headers.
-    peer.socket.save?.({ player, channel, rates });
+    peer.socket.save?.({ player, channel, rates, floor: peer.floor });
   }
 
   function expire() {
@@ -119,7 +120,8 @@ export function createLiveWorld({ game, store = memoryLiveStore(), now = Date.no
     if (!prior && peers.size >= maxPlayers) return socket.close(4008);
     const entries = store.load("moderation:" + player.handle) ?? [];
     if (prior) drop(prior, 4009);
-    const peer = { player, socket, entries, rates: saved?.rates ?? {}, channel: saved?.channel ?? "public" };
+    const peer = { player, socket, entries, rates: saved?.rates ?? {}, channel: saved?.channel ?? "public",
+      floor: saved?.floor ?? null };
     peers.set(socket, peer);
     online.set(player.handle, peer);
     if (saved) return;
@@ -174,6 +176,27 @@ export function createLiveWorld({ game, store = memoryLiveStore(), now = Date.no
     return true;
   }
 
+  // Numbered CB channels permit one speaker. No timer keeps an idle world
+  // awake. A missing release expires after 1.5 seconds without audio.
+  function validFloor(peer, at) {
+    return peer.floor && peer.floor.until > at && peer.floor.end > at;
+  }
+
+  function claim(peer, key) {
+    if (!Number.isInteger(key) || key < 0 || key > 0xffffffff ||
+        !radio.test(peer.channel) || !peer.player.talk) throw refuse("floor-unavailable");
+    const at = now();
+    for (const speaker of peers.values()) {
+      if (speaker.channel === peer.channel && validFloor(speaker, at)) {
+        const status = speaker === peer && speaker.floor.key === key ? "granted" : "busy";
+        send(peer, { type: "floor", key, status });
+        return;
+      }
+    }
+    peer.floor = { key, until: at + 1500, end: at + 60_000 };
+    send(peer, { type: "floor", key, status: "granted" });
+  }
+
   function relay(peer, frame) {
     if (!peer.player.talk) throw refuse("talk-disabled");
     const { handle, name } = peer.player;
@@ -185,6 +208,15 @@ export function createLiveWorld({ game, store = memoryLiveStore(), now = Date.no
       out = { type: "chat", handle, name, text };
     } else {
       if (!validPacket(frame)) throw refuse("bad-voice");
+      if (radio.test(peer.channel)) {
+        const at = now();
+        if (!validFloor(peer, at)) {
+          if (peer.floor) send(peer, { type: "floor", key: peer.floor.key, status: "expired" });
+          peer.floor = null;
+          return;
+        }
+        peer.floor.until = at + 1500;
+      }
       out = { type: "voice", handle, seq: frame.seq, opus: frame.opus };
     }
     let delivered = false;
@@ -209,9 +241,14 @@ export function createLiveWorld({ game, store = memoryLiveStore(), now = Date.no
         break;
       }
       case "tune":
+        peer.floor = null;
         if (!tune(peer, frame.channel)) throw refuse("tune-rejected");
         peer.channel = frame.channel;
         send(peer, { type: "tuned", channel: peer.channel });
+        break;
+      case "claim": claim(peer, frame.key); break;
+      case "release":
+        if (peer.floor?.key === frame.key) peer.floor = null;
         break;
       case "moderate": moderate(peer, frame); break;
       case "ping": send(peer, { type: "pong" }); break;

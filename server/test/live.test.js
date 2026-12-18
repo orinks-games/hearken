@@ -123,6 +123,7 @@ test("radio, team, reciprocal direct and proximity channels route both voice and
   a.tune("radio-40");
   b.tune("radio-39");
   c.tune("radio-40");
+  a.post({ type: "claim", key: 1 });
   a.post(voice);
   assert.equal(b.last("voice"), undefined);
   assert.equal(c.last("voice").handle, ali.handle);
@@ -207,6 +208,7 @@ test("hibernation restores channels and rate counters without persisting chat or
   const a = connect(world, ali), b = connect(world, lee);
   a.tune("radio-1");
   b.tune("radio-1");
+  a.post({ type: "claim", key: 2 });
   a.post(voice);
   a.post(chat);
   assert.doesNotMatch(JSON.stringify([a.saved, store.load("state")]), /Hello|opus|\+P\/\+/);
@@ -218,6 +220,42 @@ test("hibernation restores channels and rate counters without persisting chat or
   assert.equal(b.last("voice").channel, "radio-1");
   for (let i = 0; i < 6; i++) next.message(a, JSON.stringify(chat));
   assert.equal(a.closed, 4008);
+});
+
+test("numbered radio allows a single speaker, explicit release and stale floor expiry", () => {
+  let time = 0;
+  const world = createLiveWorld({ game: harbor, now: () => time });
+  const a = connect(world, ali), b = connect(world, lee), c = connect(world, jo);
+  for (const s of [a, b, c]) s.tune("radio-20");
+  const claim = (s, key) => {
+    s.post({ type: "claim", key });
+    return s.last("floor").status;
+  };
+  assert.equal(claim(a, 1), "granted");
+  assert.equal(claim(b, 2), "busy");
+  b.post(voice);
+  assert.equal(c.last("voice"), undefined);
+  a.post(voice);
+  assert.equal(c.last("voice").handle, ali.handle);
+  a.post({ type: "release", key: 99 });
+  assert.equal(claim(b, 3), "busy");
+  a.post({ type: "release", key: 1 });
+  assert.equal(claim(b, 4), "granted");
+  time = 1501;
+  assert.equal(claim(a, 5), "granted");
+  b.post(voice);
+  assert.equal(b.last("floor").status, "expired");
+  a.tune("public");
+  assert.equal(claim(c, 6), "granted");
+  world.close(c);
+  assert.equal(claim(b, 7), "granted");
+  for (let i = 0; i < 60; i++) {
+    time += 1000;
+    b.post(voice);
+  }
+  assert.equal(b.last("floor").status, "expired");
+  a.tune("radio-20");
+  assert.equal(claim(a, 8), "granted");
 });
 
 test("bad input, bans, player caps and rate limits fail closed", () => {
