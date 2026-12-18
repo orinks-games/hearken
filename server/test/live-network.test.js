@@ -9,6 +9,17 @@ import { attachLive, accountLogin } from "../src/live-node.js";
 import { harbor } from "../examples/harbor.js";
 import { credentials, localWorker, dial, exercise } from "./live-support.js";
 
+test("a second local launch cannot take an active server's port", async () => {
+  const host = await serve(() => new Response("active"), { port: 0 });
+  try {
+    const { port } = host.address();
+    await assert.rejects(serve(() => new Response("replacement"), { port }), { code: "EADDRINUSE" });
+    assert.equal(await (await fetch("http://127.0.0.1:" + port)).text(), "active");
+  } finally {
+    host.close();
+  }
+});
+
 test("the Node host orders live actions and authenticates through Hearken accounts", async () => {
   const accounts = memoryAccounts();
   const server = await serve(() => new Response(null, { status: 404 }), { port: 0 });

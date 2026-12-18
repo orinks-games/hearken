@@ -1,8 +1,11 @@
 //! Run through node server/test/live-wire.js. No microphone or speaker needed.
 #![cfg(feature = "live")]
 
+#[path = "live_wire/ui.rs"]
+mod harbor_flow;
+
 use hearken::comms::{Frame, TransmitMode, Voice, SAMPLES};
-use hearken::rooms::live::{LiveClient, LiveCommand, LiveError, LiveEvent};
+use hearken::rooms::live::{FloorStatus, LiveClient, LiveCommand, LiveError, LiveEvent};
 use serde_json::json;
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
@@ -30,7 +33,9 @@ fn source() -> Vec<i16> {
     if let Ok(path) = env::var("HEARKEN_TEST_PCM") {
         return fs::read(path)
             .unwrap()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|x| i16::from_le_bytes([x[0], x[1]]))
             .collect();
     }
@@ -194,7 +199,47 @@ fn live_harbor() {
             |e| matches!(e, LiveEvent::Tuned { channel } if channel == "radio-9"),
         );
     }
+    a.send(LiveCommand::Claim { key: 1 }).unwrap();
+    wait(&mut a, |e| {
+        matches!(
+            e,
+            LiveEvent::Floor {
+                key: 1,
+                status: FloorStatus::Granted
+            }
+        )
+    });
+    b.send(LiveCommand::Claim { key: 2 }).unwrap();
+    wait(&mut b, |e| {
+        matches!(
+            e,
+            LiveEvent::Floor {
+                key: 2,
+                status: FloorStatus::Busy
+            }
+        )
+    });
     relay(&mut a, &mut b, &handle);
+    a.send(LiveCommand::Release { key: 1 }).unwrap();
+    a.send(LiveCommand::Chat {
+        text: "Over".into(),
+    })
+    .unwrap();
+    wait(
+        &mut b,
+        |e| matches!(e, LiveEvent::Chat {text, ..} if text == "Over"),
+    );
+    b.send(LiveCommand::Claim { key: 3 }).unwrap();
+    wait(&mut b, |e| {
+        matches!(
+            e,
+            LiveEvent::Floor {
+                key: 3,
+                status: FloorStatus::Granted
+            }
+        )
+    });
+    b.send(LiveCommand::Release { key: 3 }).unwrap();
     let mut replacement = LiveClient::connect(&url, &first).unwrap();
     wait(
         &mut replacement,
@@ -231,4 +276,40 @@ fn live_harbor() {
         &mut replacement,
         |e| matches!(e, LiveEvent::Snapshot {players, ..} if players.len() == 1),
     );
+    if env::var("HEARKEN_TEST_RESTART").as_deref() == Ok("1") {
+        println!("Restart the local world now");
+        for client in [&mut replacement, &mut b] {
+            wait(client, |e| {
+                matches!(e, LiveEvent::Disconnected { retrying: true, .. })
+            });
+            wait(
+                client,
+                |e| matches!(e, LiveEvent::Welcome {revision: r, channel, ..} if *r > revision && channel == "public"),
+            );
+            assert_eq!(
+                client.send(LiveCommand::Chat {
+                    text: "Must not leak".into()
+                }),
+                Err(LiveError::TuneRequired)
+            );
+            client
+                .send(LiveCommand::Tune {
+                    channel: "team".into(),
+                })
+                .unwrap();
+            wait(
+                client,
+                |e| matches!(e, LiveEvent::Tuned {channel} if channel == "team"),
+            );
+        }
+        replacement
+            .send(LiveCommand::Chat {
+                text: "Back online".into(),
+            })
+            .unwrap();
+        wait(
+            &mut b,
+            |e| matches!(e, LiveEvent::Chat {text, ..} if text == "Back online"),
+        );
+    }
 }

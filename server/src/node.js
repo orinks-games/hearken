@@ -115,5 +115,11 @@ export function serve(fetch, { port = 8787, host = "127.0.0.1", trustProxy = fal
       res.end();
     }
   });
-  return new Promise((resolve) => server.listen(port, host, () => resolve(server)));
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => {
+      server.off("error", reject);
+      resolve(server);
+    });
+  });
 }
