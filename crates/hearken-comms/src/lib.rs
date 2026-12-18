@@ -15,6 +15,7 @@ pub const SAMPLES: usize = 960;
 pub type Frame = [f32; SAMPLES];
 const WINDOW: i32 = 12;
 const MAX_SPEAKERS: usize = 32;
+const ACTIVE_FRAMES: u8 = 13; // Trigger frame and 240 ms of hangover.
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TransmitMode {
@@ -46,7 +47,11 @@ impl Speaker {
 
     fn insert(&mut self, sequence: u32, packet: &[u8]) -> Result<(), String> {
         let delta = sequence.wrapping_sub(self.next) as i32;
-        if delta >= WINDOW {
+        // PTT silence consumes time but no sequence numbers. A resumed
+        // stream may start inside the interval we tentatively concealed.
+        // Never rewind into audio that was actually decoded.
+        let resumed = self.pending.is_empty() && delta < 0 && delta >= -i32::from(self.missing);
+        if resumed || delta >= WINDOW {
             // Drop the backlog after a long gap or producer overrun.
             *self = Self::new(sequence)?;
         } else if delta < 0 {
@@ -159,7 +164,7 @@ impl Voice {
         if self.mode == TransmitMode::VoiceActivation {
             // About -40 dBFS RMS, with 240 ms release across quiet syllables.
             if frame.iter().map(|x| x * x).sum::<f32>() >= 0.0001 * SAMPLES as f32 {
-                self.hangover = 13;
+                self.hangover = ACTIVE_FRAMES;
             } else {
                 self.hangover = self.hangover.saturating_sub(1);
             }
@@ -179,6 +184,9 @@ impl Voice {
         codec::validate(opus)?;
         if speaker.is_empty() || speaker.len() > 256 {
             return Err("Invalid voice speaker".into());
+        }
+        if self.volume == 0. {
+            return Ok(());
         }
         if let Some(source) = self.speakers.get_mut(speaker) {
             return source.insert(sequence, opus);
@@ -222,6 +230,9 @@ impl Voice {
         } else {
             0.
         };
+        if self.volume == 0. {
+            self.reset_receive();
+        }
     }
 
     pub fn reset_receive(&mut self) {

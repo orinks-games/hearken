@@ -148,3 +148,57 @@ fn reject_invalid_packets_and_limit_speakers_and_backlog() {
         assert!(v.speakers["0"].pending.len() <= WINDOW as usize);
     }
 }
+
+#[test]
+fn short_ptt_gap_preserves_resumed_speech_and_reorders_loss() {
+    for gap in 1..=3 {
+        let mut source = Voice::default();
+        source.set_focused(true);
+        source.set_mode(TransmitMode::PushToTalk);
+        source.set_ptt(true);
+        let mut listener = Voice::default();
+        let first = source.capture(&vowel(9)).unwrap().unwrap();
+        listener.receive("a", 0, &first).unwrap();
+        for _ in 0..3 {
+            listener.render();
+        }
+        source.set_ptt(false);
+        for _ in 0..gap {
+            assert!(source.capture(&vowel(10)).unwrap().is_none());
+            listener.render();
+        }
+        source.set_ptt(true);
+        let packets: Vec<_> = (10..14)
+            .map(|i| source.capture(&vowel(i)).unwrap().unwrap())
+            .collect();
+        listener.receive("a", 1, &packets[0]).unwrap();
+        listener.receive("a", 4, &packets[3]).unwrap();
+        listener.receive("a", 2, &packets[1]).unwrap();
+        // Packet 3 is lost. One 20 ms render per tick.
+        for _ in 0..2 {
+            listener.render();
+        }
+        for seq in 1..=4 {
+            let frame = listener.render();
+            assert!(power(&frame) > 0.00001, "gap {gap}, packet {seq}");
+            assert_eq!(listener.speakers["a"].next, seq + 1);
+        }
+    }
+}
+
+#[test]
+fn malformed_lengths_and_muted_packets_never_reach_playout() {
+    let mut v = Voice::default();
+    // Two 10 ms VBR frames with no length byte for the first.
+    assert!(v.receive("a", 0, &[0x02]).is_err());
+    assert!(v.speakers.is_empty());
+    let p = Encoder::new().unwrap().encode(&vowel(10)).unwrap();
+    v.receive("a", 1, &p).unwrap();
+    v.set_volume(0.);
+    v.receive("a", 2, &p).unwrap();
+    v.set_volume(1.);
+    assert!(v.speakers.is_empty());
+    for _ in 0..5 {
+        assert_eq!(power(&v.render()), 0.);
+    }
+}
