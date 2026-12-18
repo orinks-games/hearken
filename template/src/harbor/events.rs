@@ -1,9 +1,22 @@
 use super::*;
-use hearken::ChatLevel;
+use hearken::{rooms::live::FloorStatus, ChatLevel};
 
 impl Harbor {
     pub(super) fn event(&mut self, ctx: &mut Context, event: LiveEvent, lines: &mut Vec<String>) {
         match event {
+            LiveEvent::Floor { status, .. } => match status {
+                FloorStatus::Granted => {
+                    ctx.play_ui(UiSound::Select);
+                }
+                FloorStatus::Busy => {
+                    ctx.play_ui(UiSound::Error);
+                    ctx.say("Radio busy. Release and try again.");
+                }
+                FloorStatus::Expired => {
+                    ctx.play_ui(UiSound::Back);
+                    ctx.say("Transmission ended. Release and try again.");
+                }
+            },
             LiveEvent::Welcome {
                 handle,
                 revision,
@@ -12,6 +25,7 @@ impl Harbor {
                 channel,
             } => {
                 let returning = !self.handle.is_empty();
+                self.confirm = None;
                 self.handle = handle;
                 self.revision = revision;
                 self.state = state;
@@ -50,10 +64,7 @@ impl Harbor {
                     ctx.say_queued(format!("Clinic deliveries {}.", self.state["delivered"]));
                 }
                 if self.players.len() != before {
-                    ctx.say_queued(format!(
-                        "{} other players in Harbor relay.",
-                        self.players.len()
-                    ));
+                    ctx.say_queued(format!("{} in Harbor relay.", self.player_count()));
                 }
             }
             LiveEvent::Ack { id, .. } if self.pending.as_ref() == Some(&id) => self.pending = None,
@@ -63,6 +74,7 @@ impl Harbor {
                 }
                 if code == "tune-rejected" {
                     self.channel = None;
+                    self.confirm = None;
                 }
                 ctx.play_ui(UiSound::Error);
                 ctx.say(explain(&code));
@@ -73,14 +85,18 @@ impl Harbor {
                 self.confirm = None;
                 self.players.clear();
                 self.draft.borrow_mut().take();
-                self.status = if retrying {
+                let status = if retrying {
                     format!("{error} Reconnecting. Voice off.")
                 } else {
                     format!("{error} Press Escape to return to the menu.")
                 };
-                ctx.say(self.status.clone());
+                if self.status != status {
+                    self.status = status;
+                    ctx.say(self.status.clone());
+                }
             }
             LiveEvent::Tuned { channel } => {
+                self.confirm = None;
                 if let Some(n) = channel.strip_prefix("radio-").and_then(|n| n.parse().ok()) {
                     self.frequency = n;
                 }
@@ -153,7 +169,7 @@ impl Harbor {
             }
             ChatLevel::Spoken => {
                 for line in lines {
-                    ctx.say_queued(line);
+                    ctx.say_private(&line, false);
                 }
             }
             ChatLevel::Sound => {

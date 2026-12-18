@@ -13,17 +13,18 @@ type Context = Ctx<HelloGame>;
 
 pub fn join(ctx: &mut Context) {
     if !ctx.online.is_connected() || ctx.online.is_guest() {
-        ctx.push(hearken::screens::OnlineAccountScreen::new());
-        ctx.say_queued(
-            "Harbor relay needs a connected account. After connecting, choose Harbor relay again.",
-        );
+        ctx.push(hearken::screens::OnlineAccountScreen::for_activity(
+            "Harbor relay",
+        ));
         return;
     }
     match ctx.online.join_world("harbor") {
-        Ok(client) => ctx.push(Harbor::new(
-            LiveSession::new(client),
-            ctx.online.account_generation(),
-        )),
+        Ok(client) => {
+            let mut session = LiveSession::new(client);
+            session.set_volume(f32::from(ctx.settings.online.voice_volume()) / 100.);
+            let name = ctx.online.player_name().unwrap_or("Driver").to_owned();
+            ctx.push(Harbor::new(session, ctx.online.account_generation(), name));
+        }
         Err(error) => ctx.say(error.to_string()),
     }
 }
@@ -35,12 +36,13 @@ enum Draft {
 
 enum Confirm {
     Block(String),
-    Activation,
+    Activation(String),
 }
 
 struct Harbor {
     session: LiveSession,
     account: u64,
+    name: String,
     handle: String,
     state: Value,
     revision: u64,
@@ -60,10 +62,11 @@ struct Harbor {
 }
 
 impl Harbor {
-    fn new(session: LiveSession, account: u64) -> Self {
+    fn new(session: LiveSession, account: u64, name: String) -> Self {
         Self {
             session,
             account,
+            name,
             handle: String::new(),
             state: Value::Null,
             revision: 0,
@@ -108,14 +111,23 @@ impl Harbor {
             return self.status.clone();
         }
         format!(
-            "{} Dock stock {}. Delivered {}. {} other players. {}. {}.",
+            "{}. {} Dock stock {}. Delivered {}. {}. {}. {}.",
+            self.name,
             self.location(),
             self.state["dock"],
             self.state["delivered"],
-            self.players.len(),
+            self.player_count(),
             self.channel_name(),
             self.audio_status()
         )
+    }
+
+    fn player_count(&self) -> String {
+        match self.players.len() {
+            0 => "No other players".into(),
+            1 => "1 other player".into(),
+            n => format!("{n} other players"),
+        }
     }
 
     fn channel_name(&self) -> String {
@@ -143,7 +155,15 @@ impl Harbor {
             TransmitMode::PushToTalk => "Push to talk, hold V",
             TransmitMode::VoiceActivation => "Voice activation on",
         };
-        format!("{mode}, volume {:.0} percent", self.session.volume() * 100.)
+        let active = if self.session.is_transmitting() {
+            "Transmitting. "
+        } else {
+            ""
+        };
+        format!(
+            "{active}{mode}, volume {:.0} percent",
+            self.session.volume() * 100.
+        )
     }
 
     fn suspend(&mut self) {
@@ -213,6 +233,10 @@ impl State<HelloGame> for Harbor {
                 return;
             }
             InputEvent::KeyUp { key: Key::V, .. } => {
+                if self.session.is_transmitting() && self.session.mode() == TransmitMode::PushToTalk
+                {
+                    ctx.play_ui(UiSound::Back);
+                }
                 self.session.set_ptt(false);
                 return;
             }
@@ -267,9 +291,6 @@ impl State<HelloGame> for Harbor {
             "Left and Right travel. Space transfers cargo. F1 reads controls. Escape leaves."
                 .into(),
         ];
-        if self.session.is_transmitting() {
-            lines.push("Transmitting".into());
-        }
         if let Some((_, name)) = self.selection() {
             lines.push(format!("Selected player: {name}"));
         }

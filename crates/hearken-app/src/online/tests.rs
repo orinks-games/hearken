@@ -56,6 +56,34 @@ fn connected() -> OnlineSettings {
     }
 }
 
+#[cfg(feature = "live")]
+#[test]
+fn live_world_uses_a_single_path_component_and_needs_an_account() {
+    use hearken_rooms::live::LiveError;
+
+    let offline = Online::new(config(), &OnlineSettings::default());
+    assert!(matches!(
+        offline.join_world("dock-2"),
+        Err(LiveError::Unauthorized)
+    ));
+    let online = Online::new(config(), &connected());
+    for world in [
+        "",
+        "a/b",
+        "../a",
+        "a?query",
+        "a#",
+        "https://host",
+        "a%2fb",
+        &"a".repeat(65),
+    ] {
+        assert!(matches!(
+            online.join_world(world),
+            Err(LiveError::InvalidEndpoint)
+        ));
+    }
+}
+
 fn run() -> Run {
     Run {
         build: hearken_replay::BuildId([1; 32]),

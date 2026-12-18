@@ -35,6 +35,7 @@ impl Harbor {
 
     pub(super) fn tune(&mut self, ctx: &mut Context, channel: String) {
         if self.send(ctx, LiveCommand::Tune { channel }) {
+            self.confirm = None;
             self.channel = None;
         }
     }
@@ -73,7 +74,8 @@ impl Harbor {
             *draft.borrow_mut() = Some(value);
             ctx.pop_quiet();
         })
-        .max_len(if radio { 2 } else { 200 });
+        .max_len(if radio { 2 } else { 200 })
+        .without_transcript();
         ctx.push(field);
     }
 
@@ -190,9 +192,17 @@ impl Harbor {
             }
             Key::P => self.session.set_mode(TransmitMode::PushToTalk),
             Key::A => {
-                if !matches!(confirm, Some(Confirm::Activation)) {
+                let Some(channel) = self
+                    .channel
+                    .as_ref()
+                    .filter(|_| self.session.is_connected())
+                else {
+                    ctx.say("Wait for a confirmed channel before enabling voice activation.");
+                    return;
+                };
+                if !matches!(confirm, Some(Confirm::Activation(ref target)) if target == channel) {
                     ctx.say(format!("{}. Voice activation sends microphone sound automatically, including background speech. Use headphones. Press A again within ten seconds to enable.", self.channel_name()));
-                    self.confirm = Some((Confirm::Activation, Instant::now()));
+                    self.confirm = Some((Confirm::Activation(channel.clone()), Instant::now()));
                     return;
                 }
                 self.session.set_mode(TransmitMode::VoiceActivation)
@@ -212,6 +222,9 @@ impl Harbor {
                     0.1
                 };
                 self.session.set_volume(self.session.volume() + step);
+                ctx.settings.online.live_volume =
+                    Some((self.session.volume() * 100.).round() as u8);
+                ctx.save_settings();
                 ctx.say(format!(
                     "Voice volume {:.0} percent.",
                     self.session.volume() * 100.
@@ -275,7 +288,7 @@ impl Harbor {
 
     fn read_chat(&mut self, ctx: &mut Context) {
         if let Some(line) = self.history.get(self.read_back) {
-            ctx.say(line.clone());
+            ctx.say_private(line, true);
             self.read_back = (self.read_back + 1) % self.history.len();
         } else {
             ctx.say("No chat yet.");

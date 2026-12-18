@@ -64,6 +64,18 @@ impl Menu for Title {
                 ),
             );
         }
+        #[cfg(feature = "lobby")]
+        if _ctx.online.offers_rooms() {
+            items.push(
+                MenuItem::new(
+                    "Lobby and friends",
+                    |_s: &mut Self, ctx: &mut Ctx<HelloGame>| {
+                        ctx.push(hearken::screens::PlayOnlineScreen::<HelloGame>::new());
+                    },
+                )
+                .help("Find players, manage friends, invite someone to Pebbles or review notices."),
+            );
+        }
         items.extend([
             MenuItem::new("Settings", |_s: &mut Self, ctx: &mut Ctx<HelloGame>| {
                 ctx.push(SettingsScreen::<HelloGame>::new())

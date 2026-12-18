@@ -30,6 +30,22 @@ impl hearken::Game for HelloGame {
     type Action = HelloAction;
     type Category = hearken::NoCategory;
 
+    #[cfg(feature = "lobby")]
+    fn lobby() -> Option<hearken::LobbyConfig<Self>> {
+        Some(
+            hearken::LobbyConfig::new(|_| vec![online::pebbles_kind()])
+                .title("Lobby and friends")
+                .key(Chord::plain(Key::F3))
+                // Holding announcements also disables a room's chat keys.
+                .hold(|_, top| matches!(top, "harbor" | "text_entry")),
+        )
+    }
+
+    #[cfg(feature = "live")]
+    fn live_voice_chat() -> bool {
+        true
+    }
+
     #[cfg(feature = "live")]
     fn chat_for(_ctx: &hearken::Ctx<Self>, top: &str) -> Option<hearken::ChatConfig> {
         if top == "harbor" {

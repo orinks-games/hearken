@@ -102,6 +102,13 @@ pub trait Game: Sized + 'static {
         None
     }
 
+    /// Show a separate receive level in Settings for games which expose
+    /// live voice. Building a dependency with live enabled is not consent.
+    #[cfg(feature = "live")]
+    fn live_voice_chat() -> bool {
+        false
+    }
+
     /// Chat between the players in a room: the engine's keys (T says a
     /// line, Shift+T reads the chat back) and whether it speaks incoming
     /// lines under the player's chat setting. A game whose keys clash

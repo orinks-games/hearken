@@ -17,12 +17,13 @@ use crate::HelloGame;
 
 /// The Online play menu for Pebbles, for the title to push.
 pub fn online_play() -> OnlinePlayScreen<HelloGame> {
-    OnlinePlayScreen::new(RoomKind::new(
-        "pebbles",
-        "Pebbles",
-        &Setup { pile: 10 },
-        |ctx, id| ctx.push(PebblesMatch::new(id.clone())),
-    ))
+    OnlinePlayScreen::new(pebbles_kind())
+}
+
+pub fn pebbles_kind() -> RoomKind<HelloGame> {
+    RoomKind::new("pebbles", "Pebbles", &Setup { pile: 10 }, |ctx, id| {
+        ctx.push(PebblesMatch::new(id.clone()))
+    })
 }
 
 /// A match in play, or over.
