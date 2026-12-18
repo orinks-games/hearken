@@ -2,8 +2,12 @@
 //! when muted. [Voice] is the device-independent 20 ms interface.
 mod codec;
 mod desktop;
+#[cfg(feature = "live")]
+mod session;
 use codec::{Decoder, Encoder};
 pub use desktop::DesktopVoice;
+#[cfg(feature = "live")]
+pub use session::LiveSession;
 use std::collections::HashMap;
 
 pub const RATE: u32 = 48_000;

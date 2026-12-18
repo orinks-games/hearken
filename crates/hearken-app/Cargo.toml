@@ -24,6 +24,8 @@ agent-server = []
 # connecting an account from Settings, and `ctx.rooms`: online play between
 # players (see `hearken-rooms` and `screens::rooms`). HTTPS through ureq.
 online = ["dep:ureq", "dep:hearken-replay", "dep:hearken-rooms", "dep:sha2"]
+# Live shared worlds and opt-in desktop microphone support.
+live = ["online", "hearken-rooms/live", "dep:hearken-comms", "hearken-comms/live"]
 # Discord Rich Presence for a game that gives `Game::discord` an application
 # ID: the real client over Discord's local pipe. Without it the hooks still
 # compile and nothing reaches Discord.
@@ -62,6 +64,7 @@ tempfile = { workspace = true, optional = true }
 ureq = { workspace = true, optional = true }
 hearken-replay = { workspace = true, optional = true }
 hearken-rooms = { workspace = true, optional = true }
+hearken-comms = { path = "../hearken-comms", optional = true }
 # Synced files' checksums (`sync`).
 sha2 = { version = "0.11", default-features = false, optional = true }
 hearken-update = { workspace = true, optional = true }

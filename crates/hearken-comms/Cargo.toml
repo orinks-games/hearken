@@ -8,7 +8,11 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+live = ["dep:hearken-rooms", "hearken-rooms/live"]
+
 [dependencies]
+hearken-rooms = { workspace = true, optional = true }
 cpal.workspace = true
 rtrb.workspace = true
 opusic-sys = "0.7.5"

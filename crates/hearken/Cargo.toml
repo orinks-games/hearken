@@ -39,6 +39,7 @@ voice-download = ["voice", "hearken-voice/download"]
 # Verified runs sent to the game's server: `ctx.online`, and connecting an
 # account from Settings. HTTPS through ureq.
 online = ["hearken-app/online"]
+live = ["online", "hearken-app/live"]
 
 # A released copy updating itself from wherever the game publishes it
 # (`Game::updates`): GitHub releases, any HTTPS host, or a source of the

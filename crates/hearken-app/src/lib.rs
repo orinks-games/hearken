@@ -24,6 +24,8 @@ pub mod logging;
 pub mod menu;
 #[cfg(feature = "online")]
 pub mod online;
+#[cfg(feature = "live")]
+pub use hearken_comms as comms;
 pub mod pad_keys;
 pub mod paths;
 pub mod phase;
