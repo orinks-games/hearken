@@ -50,11 +50,22 @@ export function createLiveWorld({ game, store = memoryLiveStore(), now = Date.no
   const peers = new Map();
   const online = new Map();
 
+  // Empty means no audience. Never fall back to public or let a new
+  // connection inherit the other party's microphone consent.
+  function endDirect(peer) {
+    peer.channel = "";
+    try { remember(peer); } catch { return drop(peer, 4011); }
+    send(peer, { type: "error", code: "direct-ended" });
+  }
+
   function drop(peer, code) {
     if (!peers.delete(peer.socket)) return;
     online.delete(peer.player.handle);
     if (code) {
       try { peer.socket.close(code); } catch { /* already closed */ }
+    }
+    for (const other of peers.values()) {
+      if (other.channel === "dm-" + peer.player.handle) endDirect(other);
     }
   }
 
@@ -81,6 +92,9 @@ export function createLiveWorld({ game, store = memoryLiveStore(), now = Date.no
     const players = [];
     for (const other of peers.values()) {
       if (sees(peer, other)) players.push({ handle: other.player.handle, name: other.player.name });
+    }
+    if (peer.channel.startsWith("dm-") && !players.some(p => peer.channel === "dm-" + p.handle)) {
+      endDirect(peer);
     }
     const data = game.view({ state: state.data, player: peer.player, players });
     if (data === undefined || typeof data?.then === "function") throw new Error("Invalid live view");
@@ -148,6 +162,7 @@ export function createLiveWorld({ game, store = memoryLiveStore(), now = Date.no
     peer.entries = entries;
     send(peer, { type: "moderated", handle, mode });
     send(peer, { type: "moderation", entries });
+    if (mode !== "none" && peer.channel === "dm-" + handle) endDirect(peer);
     refresh();
   }
 
@@ -158,7 +173,7 @@ export function createLiveWorld({ game, store = memoryLiveStore(), now = Date.no
     if (channel === "nearby") return typeof game.nearby === "function";
     if (!channel.startsWith("dm-")) return false;
     const other = online.get(channel.slice(3));
-    return Boolean(other && sees(peer, other) && sees(other, peer));
+    return Boolean(other && !policy(peer, other) && sees(peer, other) && sees(other, peer));
   }
 
   function receives(peer, other) {
@@ -199,6 +214,10 @@ export function createLiveWorld({ game, store = memoryLiveStore(), now = Date.no
 
   function relay(peer, frame) {
     if (!peer.player.talk) throw refuse("talk-disabled");
+    if (!peer.channel) {
+      if (frame.type === "chat") throw refuse("direct-ended");
+      return;
+    }
     const { handle, name } = peer.player;
     let out;
     if (frame.type === "chat") {
@@ -243,6 +262,10 @@ export function createLiveWorld({ game, store = memoryLiveStore(), now = Date.no
       case "tune":
         peer.floor = null;
         if (!tune(peer, frame.channel)) throw refuse("tune-rejected");
+        if (peer.channel !== frame.channel && peer.channel.startsWith("dm-")) {
+          const partner = online.get(peer.channel.slice(3));
+          if (partner?.channel === "dm-" + peer.player.handle) endDirect(partner);
+        }
         peer.channel = frame.channel;
         send(peer, { type: "tuned", channel: peer.channel });
         break;

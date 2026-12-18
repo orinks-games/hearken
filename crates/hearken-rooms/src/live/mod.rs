@@ -192,6 +192,11 @@ impl LiveClient {
             LiveEvent::Error { code, id: None } if code == "tune-rejected" => {
                 self.tuning = Tuning::Required;
             }
+            LiveEvent::Error { code, id: None }
+                if code == "direct-ended" && !matches!(self.tuning, Tuning::Pending(_)) =>
+            {
+                self.tuning = Tuning::Required;
+            }
             _ => {}
         }
         Some(event)

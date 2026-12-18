@@ -72,9 +72,10 @@ impl Harbor {
                 if id.is_some() && id == self.pending {
                     self.pending = None;
                 }
-                if code == "tune-rejected" {
+                if id.is_none() && matches!(code.as_str(), "tune-rejected" | "direct-ended") {
                     self.channel = None;
                     self.confirm = None;
+                    self.draft.borrow_mut().take();
                 }
                 ctx.play_ui(UiSound::Error);
                 ctx.say(explain(&code));
@@ -191,6 +192,7 @@ fn explain(code: &str) -> &'static str {
         "stale-revision" => "The world changed. R reads the new status. Try again.",
         "tune-rejected" => "Channel unavailable. Choose another channel. Home for public.",
         "dm-unavailable" => "Message not sent. Both players must select each other.",
+        "direct-ended" => "Private conversation ended. Microphone off. Choose a channel again.",
         "talk-disabled" | "screened" => "Communication refused by the host.",
         "bad-chat" => "Message not sent. Use one to two hundred characters.",
         "unknown-player" => "That player is unavailable. Select another player.",

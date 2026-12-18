@@ -150,6 +150,36 @@ test("radio, team, reciprocal direct and proximity channels route both voice and
   assert.deepEqual(b.last("snapshot").state.nearby, [jo.handle]);
 });
 
+test("a private audience ends on departure, replacement, retune or block without public fallback", () => {
+  for (const reason of ["leave", "replace", "retune", "block"]) {
+    const world = createLiveWorld({ game: harbor });
+    const a = connect(world, ali);
+    let b = connect(world, lee);
+    const stranger = connect(world, jo);
+    a.tune("dm-" + lee.handle);
+    b.tune("dm-" + ali.handle);
+    if (reason === "leave") world.close(b);
+    if (reason === "leave" || reason === "replace") b = connect(world, lee);
+    if (reason === "retune") b.tune("public");
+    if (reason === "block") {
+      b.moderate(ali, "block");
+      b.moderate(ali, "none");
+    }
+    assert.equal(a.last("error")?.code, "direct-ended", reason);
+    assert.equal(a.saved.channel, "");
+    b.tune("dm-" + ali.handle);
+    a.post(voice);
+    a.post(chat);
+    for (const peer of [b, stranger]) {
+      assert.equal(peer.last("voice"), undefined);
+      assert.equal(peer.last("chat"), undefined);
+    }
+    a.tune("dm-" + lee.handle);
+    a.post(chat);
+    assert.equal(b.last("chat").text, "Hello");
+  }
+});
+
 test("mute is one way, block is mutual and survives a restart, and unblocking works while hidden", () => {
   const store = memoryLiveStore();
   const world = createLiveWorld({ game: harbor, store });

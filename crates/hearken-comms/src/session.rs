@@ -39,7 +39,11 @@ impl Gate {
                 self.numbered = channel.starts_with("radio-");
                 self.tuned = true;
             }
-            LiveEvent::Error { code, .. } if code == "tune-rejected" => self.tuned = false,
+            LiveEvent::Error { code, id: None }
+                if matches!(code.as_str(), "tune-rejected" | "direct-ended") =>
+            {
+                self.tuned = false;
+            }
             _ => return false,
         }
         self.mode = TransmitMode::Muted;
@@ -291,6 +295,28 @@ impl LiveSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ending_a_private_conversation_drops_the_microphone_and_requires_a_new_channel() {
+        let mut gate = Gate {
+            focused: true,
+            welcomed: true,
+            tuned: true,
+            mode: TransmitMode::VoiceActivation,
+            ..Default::default()
+        };
+        assert!(gate.transition(&LiveEvent::Error {
+            code: "direct-ended".into(),
+            id: None,
+        }));
+        assert!(!gate.ready());
+        assert_eq!(gate.mode, TransmitMode::Muted);
+        gate.transition(&LiveEvent::Tuned {
+            channel: "public".into(),
+        });
+        assert!(gate.ready());
+        assert_eq!(gate.mode, TransmitMode::Muted);
+    }
 
     #[test]
     fn reconnect_and_failed_tunes_require_a_new_selection_and_microphone_consent() {

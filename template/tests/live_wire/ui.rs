@@ -103,6 +103,21 @@ fn harbor_keyboard() {
     hear(&mut b, "Ali muted");
     b.press(Key::M);
     hear(&mut b, "Ali restored");
+    a.press(Key::Down);
+    hear(&mut a, "Lee");
+    a.press(Key::D);
+    hear(&mut a, "Private with Lee");
+    b.press(Key::D);
+    hear(&mut b, "Private with Ali");
+    write(&mut a, Key::T, "Private delivery");
+    hear(&mut b, "Private. Ali: Private delivery");
+    b.press(Key::Home);
+    hear(&mut b, "Public channel");
+    hear(&mut a, "Private conversation ended. Microphone off");
+    a.press(Key::T);
+    hear(&mut a, "Choose a channel first");
+    a.press(Key::Home);
+    hear(&mut a, "Public channel");
     a.press(Key::A);
     hear(&mut a, "background speech");
     // Lose focus before confirming. This must never open a microphone.
@@ -148,7 +163,9 @@ fn harbor_keyboard() {
         .transcript
         .iter()
         .chain(&b.app.ctx.transcript)
-        .any(|s| s.contains("Silent") || s.contains("Ali: Delivered")));
+        .any(|s| s.contains("Silent")
+            || s.contains("Ali: Delivered")
+            || s.contains("Private delivery")));
     a.press(Key::Escape);
     assert_eq!(a.app.top_name(), "title");
     hear(&mut a, "Left Harbor relay");
