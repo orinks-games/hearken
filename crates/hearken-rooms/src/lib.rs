@@ -22,6 +22,8 @@
 
 mod client;
 mod error;
+#[cfg(feature = "live")]
+pub mod live;
 pub mod lobby;
 mod matches;
 pub mod protocol;
