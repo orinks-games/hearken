@@ -184,6 +184,24 @@ export function memoryRooms() {
   const invites = new Map(); // id -> invite
   const friends = new Map(); // player id -> Set(handle)
   return {
+    // Live relays need synchronous checks on each packet. Use the same
+    // maps as the HTTP routes so a changed block takes effect immediately.
+    livePolicy(presence) {
+      return {
+        visible(viewer, subject) {
+          const me = players.get(viewer.handle);
+          const them = players.get(subject.handle);
+          if (!me || !them || mutes.get(me.id)?.get(them.handle) === "block" ||
+              mutes.get(them.id)?.get(me.handle) === "block") return false;
+          const show = presence?.get(them.id)?.show;
+          return show !== "nobody" && (show !== "friends" || friends.get(them.id)?.has(me.handle) === true);
+        },
+        canHear(viewer, subject) {
+          const me = players.get(viewer.handle);
+          return Boolean(me) && !mutes.get(me.id)?.has(subject.handle);
+        },
+      };
+    },
     async create(room) {
       const id = randomId();
       let code = room.code;
