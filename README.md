@@ -56,6 +56,8 @@ A game depends on one crate, `hearken`, which brings in the rest:
 | `hearken-pack` | Encrypted sound packs, with an optional pack per folder for smaller updates. Written by `hearken release`, read by `hearken-audio`. |
 | `hearken-seal` | A game's records and saves, sealed in a release so a player cannot edit, swap or restore them (`ctx.vault`, `hearken::seal`). |
 | `hearken-replay` | Verified online runs: a run recorded as its seed and inputs, and the game's rules built for WebAssembly so a server can replay it and trust only the result it computes (`hearken::replay`, `ctx.online` with the `online` feature). The server side is `server/`; see `docs/online.md`. |
+| `hearken-rooms` | Rooms, chat, lobby, shared zones and an optional WebSocket client for [live worlds](docs/live.md). |
+| `hearken-comms` | Push to talk, voice activation and Opus playback. The [Harbor relay example](docs/live.md#try-harbor-relay) uses it with a live world. |
 | `hearken-bake` | Build scripts only: puts a release's keys into the program as scattered shares. |
 | `hearken-update` | A released game updating itself from GitHub releases, any HTTPS host, or a source of its own, with every update signed (`ctx.updates`, with the `update` feature). See `docs/updates.md`. |
 | `hearken-report` | Problem reports from the player, emailed to the developer through a relay the game names, with the session log attached, and an offer to report a crash at the next start (`ctx.reports`, with the `report` feature). See `docs/reports.md`. |
@@ -262,12 +264,17 @@ cd cave-run
 hearken play
 ```
 
-`--template=menu` (the default) is `template/` with your game's names: a
-title menu, settings, help and a practice room. `--template=blank` is one
-screen that speaks and plays a sound. `--title="Cave Run"` sets the title
-(by default it comes from the name). Both have a `sounds` folder, a test
-that keeps the program from opening a console window, and a CI workflow.
-Hearken Studio's New game runs the same command.
+`--template=menu` (the default) gives you a title menu, settings, help
+and a practice room. `--template=blank` gives you one screen that speaks
+and plays a sound. `--template=multiplayer` turns on the menu game's
+shared world, radio, chat, friends and invitations. Run
+`hearken new river-crew --template=multiplayer` and open
+`river-crew/MULTIPLAYER.md` for the [two-player test](docs/live.md#start-a-new-project).
+
+`--title="Cave Run"` sets the title. By default it comes from the name.
+All templates have a `sounds` folder, a test that keeps the program from
+opening a console window and a CI workflow. Hearken Studio's New game
+runs the same command.
 
 Or set a game up by hand:
 
