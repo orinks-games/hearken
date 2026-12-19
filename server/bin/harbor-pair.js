@@ -13,6 +13,8 @@ import { localHarbor } from "../examples/harbor-local.js";
 const exe = resolve(process.argv[2] ?? "target/debug/hello-hearken.exe");
 const modulePath = resolve(process.argv[3] ?? "target/wasm32-unknown-unknown/release/examples/pebbles.wasm");
 const root = resolve(process.argv[4] ?? "target/harbor-pair");
+const prefix = process.argv[5] ?? "HELLO_HEARKEN";
+if (!/^[A-Z][A-Z0-9_]*$/.test(prefix)) throw new Error("Invalid game environment prefix.");
 if (!existsSync(exe)) throw new Error("Build hello-hearken in debug mode with live,lobby first.");
 let db;
 const host = await localHarbor({
@@ -34,8 +36,8 @@ async function play(name) {
   settings.online = { ...settings.online, name, token, guest: false };
   writeFileSync(file, JSON.stringify(settings), { mode: 0o600 });
   const game = spawn(exe, [], {
-    env: { ...process.env, HELLO_HEARKEN_ONLINE_URL: host.origin, HELLO_HEARKEN_DATA_DIR: root,
-      HELLO_HEARKEN_TEST_PROFILE: name, HEARKEN_RULES_ID: host.build },
+    env: { ...process.env, [`${prefix}_ONLINE_URL`]: host.origin, [`${prefix}_DATA_DIR`]: root,
+      [`${prefix}_TEST_PROFILE`]: name, HEARKEN_RULES_ID: host.build },
     stdio: ["ignore", "ignore", "inherit"],
     // These are the two interactive GUI windows. Hiding them on Windows
     // would also hide them from Alt+Tab and the screen reader.

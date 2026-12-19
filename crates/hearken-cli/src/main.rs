@@ -32,7 +32,7 @@ use std::process::{Command, ExitCode, Stdio};
 
 use project::Project;
 
-const USAGE: &str = "Usage: hearken new <name> [--template=menu|blank] [--title=TITLE]
+const USAGE: &str = "Usage: hearken new <name> [--template=menu|blank|multiplayer] [--title=TITLE]
        hearken play [game] [--download | --source] [--ios]
        hearken release [game] [--channel=NAME] [--notes=FILE] [--label=NAME]
        hearken release [game] --ios [--build=N] [--sign-identity=NAME]
@@ -45,8 +45,10 @@ const USAGE: &str = "Usage: hearken new <name> [--template=menu|blank] [--title=
 
 new        makes a game in a new folder called <name> (lowercase, hyphens):
            menu (the default) has a title menu, settings, help and a
-           practice room; blank is one screen. Both have a sounds folder,
-           tests and a CI workflow.
+           practice room. Blank is one screen. Multiplayer turns on the
+           shared world, radio, chat, friends and invitations. See
+           MULTIPLAYER.md in the new game for the local two-player setup.
+           HEARKEN_NEW_ENGINE_DIR selects a local engine checkout.
 play       starts a game. With Rust installed it builds the latest source as a
            developer build; otherwise it downloads the latest release.
            --download and --source choose. --ios, on a Mac with Xcode,
