@@ -173,6 +173,16 @@ pub trait VoiceRegistry {
     /// Finish startup. Recovery registries retain their private instances
     /// for settings replay and every later health check.
     fn settle(&self) {}
+    /// Whether process-exit shutdown should leave native backend teardown to
+    /// the OS instead of running backend destructors.
+    ///
+    /// On Windows, Prism's SAPI backend tears down `ISpVoice` on its COM
+    /// worker thread during `~SapiBackend()`, which can access-violate inside
+    /// `sapi.dll` after a long session. Speech output has already been
+    /// stopped before this runs, and the process is exiting.
+    fn leak_on_shutdown(&self) -> bool {
+        false
+    }
 }
 
 impl fmt::Debug for dyn VoiceBackend {
@@ -355,6 +365,10 @@ impl VoiceRegistry for PrismRegistry {
 
     fn settle(&self) {
         self.shared.instances.settle();
+    }
+
+    fn leak_on_shutdown(&self) -> bool {
+        cfg!(target_os = "windows")
     }
 }
 

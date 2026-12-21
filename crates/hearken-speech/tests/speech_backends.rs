@@ -1337,3 +1337,154 @@ fn event_pan_preview_speaks_panned_and_reports_unsupported_when_unavailable() {
     assert!(!s2.event_supports_pan());
     assert!(!s2.say_adjustment_preview("event_speech_pan", "Center", true));
 }
+
+#[test]
+fn shutdown_stops_voices_and_honors_leak_on_shutdown() {
+    use hearken_speech::backend::SpeechError;
+    use hearken_speech::{BackendId, VoiceBackend, VoiceRegistry};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct DropTrackingRegistry {
+        inner: FakeRegistry,
+        leak: bool,
+        registry_drops: Arc<AtomicUsize>,
+        voice_drops: Arc<AtomicUsize>,
+    }
+
+    struct DropTrackingVoice {
+        inner: Box<dyn VoiceBackend>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for DropTrackingVoice {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl VoiceBackend for DropTrackingVoice {
+        fn name(&self) -> String {
+            self.inner.name()
+        }
+        fn features(&self) -> VoiceFeatures {
+            self.inner.features()
+        }
+        fn output(&mut self, text: &str, interrupt: bool) -> Result<(), SpeechError> {
+            self.inner.output(text, interrupt)
+        }
+        fn speak(&mut self, text: &str, interrupt: bool) -> Result<(), SpeechError> {
+            self.inner.speak(text, interrupt)
+        }
+        fn braille(&mut self, text: &str) -> Result<(), SpeechError> {
+            self.inner.braille(text)
+        }
+        fn stop(&mut self) -> Result<(), SpeechError> {
+            self.inner.stop()
+        }
+        fn set_rate(&mut self, rate: f64) -> Result<(), SpeechError> {
+            self.inner.set_rate(rate)
+        }
+        fn set_pitch(&mut self, pitch: f64) -> Result<(), SpeechError> {
+            self.inner.set_pitch(pitch)
+        }
+        fn set_volume(&mut self, volume: f64) -> Result<(), SpeechError> {
+            self.inner.set_volume(volume)
+        }
+        fn voices_count(&self) -> Result<usize, SpeechError> {
+            self.inner.voices_count()
+        }
+        fn voice_name(&self, index: usize) -> Result<String, SpeechError> {
+            self.inner.voice_name(index)
+        }
+        fn set_voice(&mut self, index: usize) -> Result<(), SpeechError> {
+            self.inner.set_voice(index)
+        }
+    }
+
+    impl Drop for DropTrackingRegistry {
+        fn drop(&mut self) {
+            self.registry_drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl VoiceRegistry for DropTrackingRegistry {
+        fn backend_count(&self) -> usize {
+            self.inner.backend_count()
+        }
+        fn id_at(&self, index: usize) -> Option<BackendId> {
+            self.inner.id_at(index)
+        }
+        fn id_by_name(&self, name: &str) -> Option<BackendId> {
+            self.inner.id_by_name(name)
+        }
+        fn name_of(&self, id: BackendId) -> Option<String> {
+            self.inner.name_of(id)
+        }
+        fn priority_of(&self, id: BackendId) -> i32 {
+            self.inner.priority_of(id)
+        }
+        fn acquire(&self, id: BackendId) -> Result<Box<dyn VoiceBackend>, SpeechError> {
+            Ok(Box::new(DropTrackingVoice {
+                inner: self.inner.acquire(id)?,
+                drops: Arc::clone(&self.voice_drops),
+            }))
+        }
+        fn leak_on_shutdown(&self) -> bool {
+            self.leak
+        }
+    }
+
+    // When `leak_on_shutdown` is true (Windows Prism), shutdown still stops
+    // both voices and clears availability, without dropping the native
+    // registry or backend handles (preventing sapi.dll release crashes).
+    let stoppable_main = VoiceFeatures {
+        supports_stop: true,
+        ..SPEAKING
+    };
+    let stoppable_event = VoiceFeatures {
+        supports_stop: true,
+        ..ADJUSTABLE
+    };
+    let nvda = FakeVoice::new("NVDA", 100, stoppable_main);
+    let sapi = FakeVoice::new("SAPI", 97, stoppable_event);
+    let reg_drops = Arc::new(AtomicUsize::new(0));
+    let voice_drops = Arc::new(AtomicUsize::new(0));
+    let ctx = DropTrackingRegistry {
+        inner: FakeRegistry::new(vec![nvda.clone(), sapi.clone()]),
+        leak: true,
+        registry_drops: Arc::clone(&reg_drops),
+        voice_drops: Arc::clone(&voice_drops),
+    };
+    let mut s = Speech::with_registry(Box::new(ctx), None);
+    let drops_before = voice_drops.load(Ordering::SeqCst);
+    s.shutdown();
+    assert!(!s.available());
+    assert!(nvda.state().stop_calls >= 1);
+    assert!(sapi.state().stop_calls >= 1);
+    assert_eq!(reg_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(voice_drops.load(Ordering::SeqCst), drops_before);
+
+    // When `leak_on_shutdown` is false (non-Windows and fakes), shutdown
+    // drops both voices and the registry normally.
+    let nvda2 = FakeVoice::new("NVDA", 100, stoppable_main);
+    let sapi2 = FakeVoice::new("SAPI", 97, stoppable_event);
+    let reg_drops2 = Arc::new(AtomicUsize::new(0));
+    let voice_drops2 = Arc::new(AtomicUsize::new(0));
+    let ctx2 = DropTrackingRegistry {
+        inner: FakeRegistry::new(vec![nvda2.clone(), sapi2.clone()]),
+        leak: false,
+        registry_drops: Arc::clone(&reg_drops2),
+        voice_drops: Arc::clone(&voice_drops2),
+    };
+    let mut s2 = Speech::with_registry(Box::new(ctx2), None);
+    let drops_before2 = voice_drops2.load(Ordering::SeqCst);
+    s2.shutdown();
+    assert!(!s2.available());
+    assert!(nvda2.state().stop_calls >= 1);
+    assert!(sapi2.state().stop_calls >= 1);
+    assert_eq!(reg_drops2.load(Ordering::SeqCst), 1);
+    assert_eq!(voice_drops2.load(Ordering::SeqCst), drops_before2 + 2);
+}

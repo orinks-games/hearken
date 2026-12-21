@@ -971,8 +971,14 @@ impl SpeechSink for Speech {
             player.shutdown();
         }
         self.stop();
-        self.backend = None;
-        self.event_backend = None;
-        self.ctx = None;
+        let leak = self.ctx.as_ref().is_some_and(|ctx| ctx.leak_on_shutdown());
+        let handles = (
+            self.backend.take(),
+            self.event_backend.take(),
+            self.ctx.take(),
+        );
+        if leak {
+            std::mem::forget(handles);
+        }
     }
 }
