@@ -90,6 +90,72 @@ fn output_suspended() -> bool {
     OUTPUT_SUSPENDED.load(Ordering::Acquire)
 }
 
+/// Tell macOS CoreAudio HAL to manage its own notification thread instead of
+/// binding to the first calling thread's `CFRunLoop`.
+///
+/// The built-in voice and panned-speech outputs open CoreAudio from background
+/// threads that never pump a `CFRunLoop`. Without
+/// `kAudioHardwarePropertyRunLoop = NULL`, CoreAudio HAL stops delivering
+/// device-change notifications and leaves cached default device IDs stale
+/// across sleep or disconnects (returning `kAudioHardwareBadObjectError`,
+/// `OSStatus 560947818`, on every reopen).
+#[cfg(target_os = "macos")]
+pub(crate) fn detach_coreaudio_run_loop() {
+    use std::ffi::c_void;
+    use std::sync::Once;
+
+    #[repr(C)]
+    struct AudioObjectPropertyAddress {
+        selector: u32,
+        scope: u32,
+        element: u32,
+    }
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    extern "C" {
+        fn AudioObjectSetPropertyData(
+            object_id: u32,
+            address: *const AudioObjectPropertyAddress,
+            qualifier_data_size: u32,
+            qualifier_data: *const c_void,
+            data_size: u32,
+            data: *const c_void,
+        ) -> i32;
+    }
+
+    const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+    const K_AUDIO_HARDWARE_PROPERTY_RUN_LOOP: u32 = 0x726e_6c70; // 'rnlp'
+    const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = 0x676c_6f62; // 'glob'
+    const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+
+    static DETACHED: Once = Once::new();
+    DETACHED.call_once(|| {
+        let address = AudioObjectPropertyAddress {
+            selector: K_AUDIO_HARDWARE_PROPERTY_RUN_LOOP,
+            scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let null_run_loop: *const c_void = std::ptr::null();
+        // SAFETY: `address` points to a valid `AudioObjectPropertyAddress` and
+        // `null_run_loop` is a `CFRunLoopRef` (pointer-sized, NULL) matching
+        // `data_size`. Passing NULL instructs CoreAudio HAL to use its own
+        // internal notification thread.
+        let status = unsafe {
+            AudioObjectSetPropertyData(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &address,
+                0,
+                std::ptr::null(),
+                std::mem::size_of::<*const c_void>() as u32,
+                (&null_run_loop as *const *const c_void).cast(),
+            )
+        };
+        if status != 0 {
+            log::debug!("speech: could not detach CoreAudio HAL run loop (OSStatus {status})");
+        }
+    });
+}
+
 pub use backend::{
     event_voice_choice, main_backend_options, narrator_running, pick_backend,
     pick_backend_explained, pick_backend_gated, pick_event_backend, preserve_backend_default_pitch,
