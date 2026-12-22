@@ -496,6 +496,71 @@ impl Drop for ReturnOnDrop {
     }
 }
 
+/// Tell macOS CoreAudio HAL to manage its own notification thread instead of
+/// binding to the first calling thread's `CFRunLoop`.
+///
+/// Hearken opens audio streams from background threads that never pump a
+/// `CFRunLoop`. Without `kAudioHardwarePropertyRunLoop = NULL`, CoreAudio HAL
+/// stops delivering device-change notifications and leaves cached default
+/// device IDs stale across sleep or disconnects (returning
+/// `kAudioHardwareBadObjectError`, `OSStatus 560947818`, on every reopen).
+#[cfg(target_os = "macos")]
+fn detach_coreaudio_run_loop() {
+    use std::ffi::c_void;
+    use std::sync::Once;
+
+    #[repr(C)]
+    struct AudioObjectPropertyAddress {
+        selector: u32,
+        scope: u32,
+        element: u32,
+    }
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    extern "C" {
+        fn AudioObjectSetPropertyData(
+            object_id: u32,
+            address: *const AudioObjectPropertyAddress,
+            qualifier_data_size: u32,
+            qualifier_data: *const c_void,
+            data_size: u32,
+            data: *const c_void,
+        ) -> i32;
+    }
+
+    const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+    const K_AUDIO_HARDWARE_PROPERTY_RUN_LOOP: u32 = 0x726e_6c70; // 'rnlp'
+    const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = 0x676c_6f62; // 'glob'
+    const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+
+    static DETACHED: Once = Once::new();
+    DETACHED.call_once(|| {
+        let address = AudioObjectPropertyAddress {
+            selector: K_AUDIO_HARDWARE_PROPERTY_RUN_LOOP,
+            scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let null_run_loop: *const c_void = std::ptr::null();
+        // SAFETY: `address` points to a valid `AudioObjectPropertyAddress` and
+        // `null_run_loop` is a `CFRunLoopRef` (pointer-sized, NULL) matching
+        // `data_size`. Passing NULL instructs CoreAudio HAL to use its own
+        // internal notification thread.
+        let status = unsafe {
+            AudioObjectSetPropertyData(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &address,
+                0,
+                std::ptr::null(),
+                std::mem::size_of::<*const c_void>() as u32,
+                (&null_run_loop as *const *const c_void).cast(),
+            )
+        };
+        if status != 0 {
+            log::debug!("audio: could not detach CoreAudio HAL run loop (OSStatus {status})");
+        }
+    });
+}
+
 /// Returns the system's default output device.
 ///
 /// On Windows, cpal 0.18's `default_output_device()` returns a virtual
@@ -509,6 +574,8 @@ impl Drop for ReturnOnDrop {
 /// the notification callback and `ActivateAudioInterfaceAsync`; `follow_default`
 /// already tracks default-device changes.
 fn default_output_device() -> Option<Device> {
+    #[cfg(target_os = "macos")]
+    detach_coreaudio_run_loop();
     let host = cpal::default_host();
     let default = host.default_output_device()?;
     #[cfg(target_os = "windows")]
@@ -574,5 +641,16 @@ fn device_key(device: &Device) -> String {
             .id()
             .map(|id| id.to_string())
             .unwrap_or_else(|_| "unknown device".to_string())
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::detach_coreaudio_run_loop;
+
+    #[test]
+    fn detaching_coreaudio_run_loop_is_idempotent() {
+        detach_coreaudio_run_loop();
+        detach_coreaudio_run_loop();
     }
 }
