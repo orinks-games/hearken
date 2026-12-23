@@ -7,7 +7,8 @@
   "private": true,
   "exports": {
     ".": "./src/index.js",
-    "./node": "./src/node.js"
+    "./node": "./src/node.js",
+    "./live-node": "./src/live-node.js"
   },
   "bin": {
     "hearken-online-dev": "./bin/dev-server.js"
@@ -17,5 +18,12 @@
   },
   "scripts": {
     "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "miniflare": "^5.20261216.0",
+    "wrangler": "^4.176.0"
   }
 }
