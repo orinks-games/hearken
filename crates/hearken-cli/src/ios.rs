@@ -286,9 +286,10 @@ fn build_game(project: &Project, target: Target) -> Result<PathBuf, String> {
     }
     args.extend(["--target".to_string(), target.triple.to_string()]);
     println!("Building {} for {}...", project.package, target.triple);
-    let built = Command::new("cargo")
+    let mut cargo = Command::new("cargo");
+    crate::doctor::prepare_build_cli(&mut cargo);
+    let built = cargo
         .args(&args)
-        .envs(crate::doctor::build_env())
         .envs(key_env(&hex, &seal, &rules, &identity))
         .env("IPHONEOS_DEPLOYMENT_TARGET", &project.ios.min_ios)
         .current_dir(&project.dir)
