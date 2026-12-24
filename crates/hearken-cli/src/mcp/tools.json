@@ -194,7 +194,7 @@
   },
   {
     "name": "playtest_start",
-    "description": "Build a game and open it for you to play with the other playtest tools. The real window opens, with speech and sound the person at the computer hears; saves go to a sandbox. Replies with what was heard. If the build is still going, call this again with the same arguments. For reaction-time play, turn playtest_lockstep on: game time then waits between calls.",
+    "description": "Build a game and open it for you to play with the other playtest tools. The real window opens, with speech and sound the person at the computer hears; saves go to a sandbox. Replies with what was heard. If the build is still going, call this again with the same arguments. For reaction-time play, turn playtest_lockstep on: game time then waits between calls. Warnings and errors the game logs come with the playtest replies.",
     "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
     "inputSchema": {
       "type": "object",
