@@ -611,6 +611,15 @@ When the app plays a game, the real window opens and you hear it. Its
 saves are kept apart from yours. A game needs no setup for this, and a
 release never contains it.
 
+For a big game, these make an app's work quicker:
+
+- `test_game` takes a `package`, and then builds and tests that one alone.
+- `playtest_steps` plays several keys and waits in one call. It can repeat
+  them, and stop when a line is heard.
+- `playtest_start` takes `env`, environment variables for the game, and
+  `hide_sounds`, sounds to leave out of the replies.
+- `wait`, on the tools that build, is how long a call waits for the build.
+
 ### Sealed saves
 
 A game that keeps high scores, unlocks or progress can stop players

@@ -27,15 +27,32 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-/// How long a call waits for its job before replying that it still runs.
+/// How long a call waits for its job before replying that it still runs,
+/// unless its `wait` says otherwise.
 const REPLY_WAIT: Duration = Duration::from_secs(45);
+/// The longest `wait` a call may ask for.
+const MAX_REPLY_WAIT: u64 = 1800;
 /// A playtest call may run the game for 300 seconds; past this it hangs.
 const GAME_WAIT: Duration = Duration::from_secs(330);
 /// The end of a job's output a reply carries.
 const MAX_OUTPUT: usize = 12_000;
 /// Files `list_files` names at most.
 const MAX_FILES: usize = 500;
+/// Lines `search_files` returns at most, how long each may be, and the size
+/// past which a file is not searched.
+const MAX_MATCHES: usize = 200;
+const MAX_MATCH_CHARS: usize = 300;
+const MAX_SEARCHED: u64 = 2_000_000;
+/// Steps `playtest_steps` takes at most, repeats counted, and how long it
+/// goes on starting new ones.
+const MAX_STEPS: u64 = 1000;
+const STEPS_SECONDS: f64 = 45.0;
+const MAX_STEPS_SECONDS: f64 = 1800.0;
+/// The end of a closed game's own output that says why it closed.
+const MAX_LAST_WORDS: usize = 3000;
 const PREFIX: &str = "playtest_";
+/// The job whose output is counted rather than sent whole.
+const TESTS: &str = "the tests";
 /// What a `hearken play --playtest` build says before the program's path.
 pub const PLAYTEST_BUILT: &str = "Playtest build: ";
 
@@ -59,7 +76,7 @@ const DOCS: [(&str, &str); 11] = [
     ("zones", include_str!("../../../docs/zones.md")),
 ];
 
-const INSTRUCTIONS: &str = "Makes games with the Hearken engine (Rust) on this computer. Read docs page readme before writing game code. Usual order: new_game, read and edit files, test_game, playtest_start and the playtest tools to play it, then release_game. Everything a player needs must be spoken or heard.";
+const INSTRUCTIONS: &str = "Makes games with the Hearken engine (Rust) on this computer. Read docs page readme before writing game code. Usual order: new_game, read and edit files, test_game, playtest_start and the playtest tools to play it, then release_game. In a game of many packages, name one in test_game, or every package is built. To play more than a few keys, send them together with playtest_steps. Everything a player needs must be spoken or heard.";
 
 pub fn run(folder: Option<&str>) -> Result<(), String> {
     let server = Arc::new(Server::open(folder)?);
@@ -101,11 +118,15 @@ pub struct Server {
     playtest: Mutex<Playtest>,
 }
 
+/// The one playtest. `playtest_start` moves it to `Building`, then `Open`;
+/// a failed build, `quit_game` or the game closing itself, to `Closed`.
 #[derive(Default)]
-struct Playtest {
+enum Playtest {
+    #[default]
+    Closed,
     /// The build under way, and the game it is for.
-    build: Option<(String, Arc<Job>)>,
-    game: Option<Game>,
+    Building(String, Arc<Job>),
+    Open(Game),
 }
 
 impl Server {
@@ -178,6 +199,7 @@ impl Server {
             "docs" => docs(args),
             "new_game" => self.new_game(args),
             "list_files" => self.list_files(args),
+            "search_files" => self.search_files(args),
             "read_file" => {
                 let path = self.file(args)?;
                 let text = read_text(&path)?;
@@ -185,36 +207,29 @@ impl Server {
             }
             "write_file" => self.write_file(args),
             "edit_file" => self.edit_file(args),
-            "test_game" => {
-                let mut cmd = Command::new("cargo");
-                cmd.arg("test").envs(crate::doctor::build_env());
-                if let Some(filter) = args["filter"].as_str() {
-                    // After `--`, so a filter can never be read as a Cargo option.
-                    cmd.args(["--", filter]);
-                }
-                self.run_job("the tests", cmd, &self.game(args)?)
-            }
-            "play_game" => self.hearken("the build", &["play"], &self.game(args)?),
+            "test_game" => self.test_game(args),
+            "play_game" => self.hearken("the build", &["play"], &self.game(args)?, args),
             "release_game" => self.release(args),
-            "update_hearken" => self.hearken("the update", &["update"], &self.game(args)?),
+            "update_hearken" => self.hearken("the update", &["update"], &self.game(args)?, args),
             "release_keys" => {
                 let command = match text(args, "key")? {
                     "seal" => "seal-key",
                     "update" => "update-key",
                     _ => return Err("key is seal or update.".into()),
                 };
-                self.hearken("the key check", &[command], &self.game(args)?)
+                self.hearken("the key check", &[command], &self.game(args)?, args)
             }
-            "check_computer" => self.hearken("the check", &["doctor"], &self.root),
+            "check_computer" => self.hearken("the check", &["doctor"], &self.root, args),
             "job_status" => {
                 let job = self.job(args)?;
-                self.finish(&job)
+                self.finish(&job, reply_wait(args)?)
             }
             "job_stop" => {
                 self.job(args)?.stop()?;
                 Ok("Stopped.".into())
             }
             "playtest_start" => self.playtest_start(args),
+            "playtest_steps" => self.playtest_steps(args),
             _ => match name.strip_prefix(PREFIX) {
                 Some(tool) if game_tools().iter().any(|t| t["name"] == tool) => {
                     self.playtest_call(tool, args)
@@ -278,36 +293,18 @@ impl Server {
             words.push(format!("--title={t}"));
         }
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
-        self.hearken("making the game", &words, &self.root)
+        self.hearken("making the game", &words, &self.root, args)
     }
 
     fn list_files(&self, args: &Value) -> Reply {
         let game = self.game(args)?;
-        let from = match args["path"].as_str().filter(|p| !p.is_empty()) {
-            Some(path) => inside(&game, path)?,
-            None => game.clone(),
-        };
-        let mut found = Vec::new();
-        let mut folders = vec![from];
-        while let Some(dir) = folders.pop() {
-            for entry in fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
-                let Ok(kind) = entry.file_type() else {
-                    continue;
-                };
-                let name = entry.file_name();
-                if kind.is_dir() {
-                    if name != ".git" && name != "target" && name != "node_modules" {
-                        folders.push(entry.path());
-                    }
-                } else if kind.is_file() {
-                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    let path = entry.path();
-                    let rel = path.strip_prefix(&game).unwrap_or(&path);
-                    let rel = rel.to_string_lossy().replace('\\', "/");
-                    found.push(format!("{rel} ({size} bytes)"));
-                }
-            }
-        }
+        let mut found: Vec<String> = files(&game, args)?
+            .into_iter()
+            .map(|(rel, path)| {
+                let size = path.metadata().map(|m| m.len()).unwrap_or(0);
+                format!("{rel} ({size} bytes)")
+            })
+            .collect();
         found.sort();
         let more = found.len().saturating_sub(MAX_FILES);
         found.truncate(MAX_FILES);
@@ -316,6 +313,44 @@ impl Server {
         }
         Ok(if found.is_empty() {
             "No files.".into()
+        } else {
+            found.join("\n")
+        })
+    }
+
+    /// The lines that contain `text`, any case, as `path:line: text`.
+    fn search_files(&self, args: &Value) -> Reply {
+        let game = self.game(args)?;
+        let want = text(args, "text")?.to_lowercase();
+        if want.is_empty() {
+            return Err("text is empty.".into());
+        }
+        let mut found = Vec::new();
+        let mut more = 0usize;
+        for (rel, path) in files(&game, args)? {
+            if path.metadata().map_or(true, |m| m.len() > MAX_SEARCHED) {
+                continue;
+            }
+            let Ok(body) = read_text(&path) else {
+                continue;
+            };
+            for (i, line) in body.lines().enumerate() {
+                if !line.to_lowercase().contains(&want) {
+                    continue;
+                }
+                if found.len() == MAX_MATCHES {
+                    more += 1;
+                    continue;
+                }
+                let line: String = line.trim().chars().take(MAX_MATCH_CHARS).collect();
+                found.push(format!("{rel}:{}: {line}", i + 1));
+            }
+        }
+        if more > 0 {
+            found.push(format!("and {more} more. Name a folder or longer text."));
+        }
+        Ok(if found.is_empty() {
+            "Not found.".into()
         } else {
             found.join("\n")
         })
@@ -375,17 +410,40 @@ impl Server {
             words.push(format!("--notes={}", path.display()));
         }
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
-        self.hearken("the release", &words, &game)
+        self.hearken("the release", &words, &game, args)
     }
 
     /// This same command with other words, as a job.
-    fn hearken(&self, what: &'static str, words: &[&str], dir: &Path) -> Reply {
-        self.run_job(what, hearken(words)?, dir)
+    fn hearken(&self, what: &'static str, words: &[&str], dir: &Path, args: &Value) -> Reply {
+        self.run_job(what, hearken(words)?, dir, args)
     }
 
-    fn run_job(&self, what: &'static str, cmd: Command, dir: &Path) -> Reply {
+    fn run_job(&self, what: &'static str, cmd: Command, dir: &Path, args: &Value) -> Reply {
+        let wait = reply_wait(args)?;
         let job = self.start_job(what, cmd, dir)?;
-        self.finish(&job)
+        self.finish(&job, wait)
+    }
+
+    /// `cargo test`, of the package the call names or of them all.
+    fn test_game(&self, args: &Value) -> Reply {
+        let dir = self.game(args)?;
+        let mut cmd = Command::new("cargo");
+        cmd.arg("test").envs(crate::doctor::build_env());
+        if let Some(package) = args["package"].as_str() {
+            let packages = crate::project::package_names(&dir)?;
+            // A test program is named with underscores, its package with
+            // either: take both.
+            let same = |name: &&String| name.replace('_', "-") == package.replace('_', "-");
+            let name = packages.iter().find(same).ok_or_else(|| {
+                format!("No package {package}. Packages: {}", packages.join(", "))
+            })?;
+            cmd.arg(format!("--package={name}"));
+        }
+        if let Some(filter) = args["filter"].as_str() {
+            // After `--`, so a filter can never be read as a Cargo option.
+            cmd.args(["--", filter]);
+        }
+        self.run_job(TESTS, cmd, &dir, args)
     }
 
     fn start_job(&self, what: &'static str, cmd: Command, dir: &Path) -> Result<Arc<Job>, String> {
@@ -403,19 +461,17 @@ impl Server {
             .ok_or_else(|| "There is no such job.".into())
     }
 
-    fn finish(&self, job: &Job) -> Reply {
-        match job.wait(REPLY_WAIT) {
+    fn finish(&self, job: &Job, wait: Duration) -> Reply {
+        match job.wait(wait) {
+            Some(true) if job.what == TESTS => Ok(tests_passed(&job.all_output())),
             Some(true) => Ok(job.output()),
             Some(false) => Err(job.output()),
-            None => {
-                let output = job.output();
-                Ok(format!(
-                    "Still running {} (job {}). Call job_status with it. Last line: {}",
-                    job.what,
-                    job.id,
-                    output.lines().next_back().unwrap_or("none yet")
-                ))
-            }
+            None => Ok(format!(
+                "Still running {} (job {}). Call job_status with it. Last line: {}",
+                job.what,
+                job.id,
+                job.last_line()
+            )),
         }
     }
 
@@ -424,21 +480,27 @@ impl Server {
     fn playtest_start(&self, args: &Value) -> Reply {
         let dir = self.game(args)?;
         let name = text(args, "game")?.to_string();
+        let wait = reply_wait(args)?;
+        let env = variables(&args["env"])?;
+        let hidden = words(&args["hide_sounds"], "hide_sounds")?;
         let mut playtest = lock(&self.playtest);
-        // One at a time: dropping it closes its pipe, which ends the game.
-        playtest.game = None;
-        let building = playtest.build.take().filter(|(game, _)| *game == name);
-        let job = match building {
-            Some((_, job)) => job,
-            None => {
+        // One at a time: replacing it closes its pipe, which ends the game.
+        let job = match std::mem::take(&mut *playtest) {
+            Playtest::Building(game, job) if game == name => job,
+            _ => {
                 let cmd = hearken(&["play", ".", "--playtest"])?;
                 self.start_job("the playtest build", cmd, &dir)?
             }
         };
-        match job.wait(REPLY_WAIT) {
+        match job.wait(wait) {
             None => {
-                playtest.build = Some((name, job));
-                return Ok("Still building. Call playtest_start again.".into());
+                let reply = format!(
+                    "Still building (job {}). Call playtest_start again with the same arguments. Last line: {}",
+                    job.id,
+                    job.last_line()
+                );
+                *playtest = Playtest::Building(name, job);
+                return Ok(reply);
             }
             Some(false) => return Err(job.output()),
             Some(true) => {}
@@ -448,25 +510,223 @@ impl Server {
             .lines()
             .find_map(|l| l.strip_prefix(PLAYTEST_BUILT))
             .ok_or("The build did not say where the game is.")?;
-        let mut game = Game::open(Path::new(exe), &dir)?;
+        let mut game = Game::open(Path::new(exe), &dir, &env, hidden)?;
         // The first call opens the window.
         let heard = game.call("listen", &json!({}))?;
-        playtest.game = Some(game);
+        *playtest = Playtest::Open(game);
         Ok(heard)
     }
 
-    fn playtest_call(&self, tool: &str, args: &Value) -> Reply {
+    /// Runs `with` on the open game, and closes the playtest if the game is
+    /// gone after it.
+    fn with_game(&self, with: impl FnOnce(&mut Game) -> Reply) -> Reply {
         let mut playtest = lock(&self.playtest);
-        let game = playtest
-            .game
-            .as_mut()
-            .ok_or("No game is open. Call playtest_start.")?;
-        let reply = game.call(tool, args);
-        if tool == "quit_game" || game.gone() {
-            playtest.game = None;
+        let Playtest::Open(game) = &mut *playtest else {
+            return Err("No game is open. Call playtest_start.".into());
+        };
+        let reply = with(game);
+        if game.quit || game.gone() {
+            *playtest = Playtest::Closed;
         }
         reply
     }
+
+    fn playtest_call(&self, tool: &str, args: &Value) -> Reply {
+        self.with_game(|game| game.call(tool, args))
+    }
+
+    /// Several playtest calls in one, each with what it heard.
+    fn playtest_steps(&self, args: &Value) -> Reply {
+        let steps = steps(args)?;
+        let until = args["until"].as_str().map(str::to_lowercase);
+        let limit = args["seconds"]
+            .as_f64()
+            .unwrap_or(STEPS_SECONDS)
+            .clamp(1.0, MAX_STEPS_SECONDS);
+        let end = Instant::now() + Duration::from_secs_f64(limit);
+        self.with_game(|game| run_steps(&steps, until.as_deref(), end, |t, a| game.call(t, a)))
+    }
+}
+
+/// One step of `playtest_steps`: a game tool and its arguments.
+struct Step {
+    tool: String,
+    args: Value,
+}
+
+/// The steps the call names, repeats written out.
+fn steps(args: &Value) -> Result<Vec<(usize, Arc<Step>)>, String> {
+    let list = args["steps"]
+        .as_array()
+        .filter(|l| !l.is_empty())
+        .ok_or("steps is a list of at least one step.")?;
+    let tools = game_tools();
+    let mut once = Vec::new();
+    for (i, step) in list.iter().enumerate() {
+        let n = i + 1;
+        let tool = step["tool"]
+            .as_str()
+            .ok_or_else(|| format!("Step {n} has no tool."))?;
+        let tool = tool.strip_prefix(PREFIX).unwrap_or(tool);
+        if tool == "quit_game" || !tools.iter().any(|t| t["name"] == tool) {
+            return Err(format!("Step {n}: {tool} is not a tool a step can use."));
+        }
+        let mut args = step.clone();
+        if let Some(args) = args.as_object_mut() {
+            args.remove("tool");
+        }
+        once.push((
+            n,
+            Arc::new(Step {
+                tool: tool.to_string(),
+                args,
+            }),
+        ));
+    }
+    let repeat = args["repeat"].as_u64().unwrap_or(1).max(1);
+    if repeat.saturating_mul(once.len() as u64) > MAX_STEPS {
+        return Err(format!("That is more than {MAX_STEPS} steps."));
+    }
+    Ok((0..repeat).flat_map(|_| once.iter().cloned()).collect())
+}
+
+/// Takes the steps in order, until one fails, a `wait_for` misses, `until`
+/// is heard or the time is up. The reply says which, unless all were taken.
+fn run_steps(
+    steps: &[(usize, Arc<Step>)],
+    until: Option<&str>,
+    end: Instant,
+    mut call: impl FnMut(&str, &Value) -> Reply,
+) -> Reply {
+    let mut said = Vec::new();
+    let total = steps.len();
+    for (taken, (n, step)) in steps.iter().enumerate() {
+        if taken > 0 && Instant::now() >= end {
+            said.push(format!(
+                "Stopped: time is up, after {taken} of {total} steps."
+            ));
+            return Ok(said.join("\n"));
+        }
+        let key = ["key", "button", "gesture", "text"]
+            .iter()
+            .find_map(|k| step.args[*k].as_str())
+            .map(|k| format!(" {k}"))
+            .unwrap_or_default();
+        let heard = call(&step.tool, &step.args);
+        let failed = heard.is_err();
+        let heard = heard.unwrap_or_else(|e| e);
+        said.push(format!("[{n}] {}{key}\n{}", step.tool, heard.trim_end()));
+        let taken = taken + 1;
+        if failed {
+            said.push(format!(
+                "Stopped: that failed, at {taken} of {total} steps."
+            ));
+            return Err(said.join("\n"));
+        }
+        // How the game's `wait_for` starts its reply when time ran out.
+        if step.tool == "wait_for" && heard.starts_with("(not heard") {
+            said.push(format!("Stopped: not heard, at {taken} of {total} steps."));
+            return Ok(said.join("\n"));
+        }
+        if until.is_some_and(|u| step.tool != "screen" && heard.to_lowercase().contains(u)) {
+            said.push(format!("Stopped: heard it, at {taken} of {total} steps."));
+            return Ok(said.join("\n"));
+        }
+    }
+    Ok(said.join("\n"))
+}
+
+/// The game's reply without the sounds that contain one of `hidden`.
+fn without_sounds(heard: String, hidden: &[String]) -> String {
+    if hidden.is_empty() {
+        return heard;
+    }
+    let kept: Vec<&str> = heard
+        .lines()
+        .filter(|line| {
+            let sound = line.strip_prefix("sound: ").map(str::to_lowercase);
+            !sound.is_some_and(|s| hidden.iter().any(|h| s.contains(h.as_str())))
+        })
+        .collect();
+    if kept.is_empty() && !heard.is_empty() {
+        "(silence)".into()
+    } else {
+        kept.join("\n")
+    }
+}
+
+/// How long the call says to wait for a job.
+fn reply_wait(args: &Value) -> Result<Duration, String> {
+    match &args["wait"] {
+        Value::Null => Ok(REPLY_WAIT),
+        wait => wait
+            .as_u64()
+            .map(|s| Duration::from_secs(s.min(MAX_REPLY_WAIT)))
+            .ok_or_else(|| "wait is a whole number of seconds.".into()),
+    }
+}
+
+/// A list of words, lowercase.
+fn words(list: &Value, name: &str) -> Result<Vec<String>, String> {
+    let wrong = || format!("{name} is a list of words.");
+    match list {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(list) => list
+            .iter()
+            .map(|w| {
+                w.as_str()
+                    .filter(|w| !w.is_empty())
+                    .map(str::to_lowercase)
+                    .ok_or_else(wrong)
+            })
+            .collect(),
+        _ => Err(wrong()),
+    }
+}
+
+/// Environment variables for a game, from an object of strings.
+fn variables(env: &Value) -> Result<Vec<(String, String)>, String> {
+    let wrong = || "env is an object of names and text values.".to_string();
+    match env {
+        Value::Null => Ok(Vec::new()),
+        Value::Object(env) => env
+            .iter()
+            .map(|(name, value)| {
+                let value = value.as_str().ok_or_else(wrong)?;
+                if name.is_empty() || name.contains(['=', '\0']) || value.contains('\0') {
+                    return Err(wrong());
+                }
+                Ok((name.clone(), value.to_string()))
+            })
+            .collect(),
+        _ => Err(wrong()),
+    }
+}
+
+/// What `cargo test` said when all passed: how many, and in which programs.
+fn tests_passed(output: &str) -> String {
+    let mut program = "";
+    let mut counts = Vec::new();
+    let mut total = 0u64;
+    for line in output.lines().map(str::trim) {
+        if line.starts_with("Running ") || line.starts_with("Doc-tests ") {
+            program = line.strip_prefix("Running ").unwrap_or(line);
+        } else if let Some(result) = line.strip_prefix("test result: ok. ") {
+            let passed: u64 = result
+                .split(' ')
+                .next()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            if passed > 0 {
+                total += passed;
+                counts.push(format!("{passed} in {program}"));
+            }
+        }
+    }
+    if total == 0 {
+        return "No tests ran. Nothing has that name, or there are none.".into();
+    }
+    format!("Passed: {total}.\n{}", counts.join("\n"))
 }
 
 /// Every tool: this server's, and the game's own under `playtest_`.
@@ -499,6 +759,37 @@ fn text<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
     args[name]
         .as_str()
         .ok_or_else(|| format!("{name} is required"))
+}
+
+/// The files of `game`, or of the folder in it that `path` names, sorted:
+/// each one's path in the game, and in full. Not what Git and builds keep.
+fn files(game: &Path, args: &Value) -> Result<Vec<(String, PathBuf)>, String> {
+    let from = match args["path"].as_str().filter(|p| !p.is_empty()) {
+        Some(path) => inside(game, path)?,
+        None => game.to_path_buf(),
+    };
+    let mut found = Vec::new();
+    let mut folders = vec![from];
+    while let Some(dir) = folders.pop() {
+        for entry in fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            if kind.is_dir() {
+                if name != ".git" && name != "target" && name != "node_modules" {
+                    folders.push(entry.path());
+                }
+            } else if kind.is_file() {
+                let path = entry.path();
+                let rel = path.strip_prefix(game).unwrap_or(&path);
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                found.push((rel, path));
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
 }
 
 /// `path` inside `game`: relative, never up, and not through a link that
@@ -589,6 +880,16 @@ fn scratch(what: &str, ext: &str) -> PathBuf {
     ))
 }
 
+/// The last `most` bytes of `text`, to a whole character, and whether that
+/// left any out.
+fn end_of(text: &str, most: usize) -> (bool, &str) {
+    let mut from = text.len().saturating_sub(most);
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    (from > 0, &text[from..])
+}
+
 /// No console window for a child of a server that has none itself.
 fn quiet(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
@@ -652,20 +953,22 @@ impl Job {
         }
     }
 
+    fn all_output(&self) -> String {
+        String::from_utf8_lossy(&fs::read(&self.log).unwrap_or_default()).into_owned()
+    }
+
     /// The end of what it has written.
     fn output(&self) -> String {
-        let bytes = fs::read(&self.log).unwrap_or_default();
-        let all = String::from_utf8_lossy(&bytes);
-        let all = all.trim();
-        if all.is_empty() {
-            return "(no output)".into();
+        match end_of(self.all_output().trim(), MAX_OUTPUT) {
+            (_, "") => "(no output)".into(),
+            (false, all) => all.into(),
+            (true, end) => format!("(start left out)\n{end}"),
         }
-        let mut from = all.len().saturating_sub(MAX_OUTPUT);
-        while !all.is_char_boundary(from) {
-            from += 1;
-        }
-        let cut = if from > 0 { "(start left out)\n" } else { "" };
-        format!("{cut}{}", &all[from..])
+    }
+
+    fn last_line(&self) -> String {
+        let all = self.all_output();
+        all.trim().lines().next_back().unwrap_or("none yet").into()
     }
 
     /// Ends it and everything it started.
@@ -703,19 +1006,38 @@ struct Game {
     input: ChildStdin,
     lines: Receiver<String>,
     next: u64,
+    /// What it logs, for when it closes by itself.
+    log: PathBuf,
+    /// Sounds left out of replies.
+    hidden: Vec<String>,
+    /// Whether it was told to quit.
+    quit: bool,
 }
 
 impl Game {
-    fn open(exe: &Path, dir: &Path) -> Result<Game, String> {
+    fn open(
+        exe: &Path,
+        dir: &Path,
+        env: &[(String, String)],
+        hidden: Vec<String>,
+    ) -> Result<Game, String> {
+        let log = scratch("game", "log");
+        let errors = File::options()
+            .write(true)
+            .create_new(true)
+            .open(&log)
+            .map_err(|e| e.to_string())?;
         let mut cmd = Command::new(exe);
         cmd.arg("--agent-server")
             .current_dir(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Could not start the game: {e}"))?;
+            .stderr(errors)
+            .envs(env.iter().map(|(name, value)| (name, value)));
+        let mut child = cmd.spawn().map_err(|e| {
+            let _ = fs::remove_file(&log);
+            format!("Could not start the game: {e}")
+        })?;
         let input = child.stdin.take().ok_or("The game has no input.")?;
         let output = child.stdout.take().ok_or("The game has no output.")?;
         let (send, lines) = mpsc::channel();
@@ -731,11 +1053,14 @@ impl Game {
             input,
             lines,
             next: 0,
+            log,
+            hidden,
+            quit: false,
         })
     }
 
     fn call(&mut self, tool: &str, args: &Value) -> Reply {
-        const CLOSED: &str = "The game closed. Call playtest_start to open it again.";
+        self.quit |= tool == "quit_game";
         self.next += 1;
         let args = if args.is_object() {
             args.clone()
@@ -744,16 +1069,22 @@ impl Game {
         };
         let ask = json!({ "jsonrpc": "2.0", "id": self.next, "method": "tools/call",
             "params": { "name": tool, "arguments": args } });
-        writeln!(self.input, "{ask}")
+        if writeln!(self.input, "{ask}")
             .and_then(|()| self.input.flush())
-            .map_err(|_| CLOSED)?;
+            .is_err()
+        {
+            return Err(self.closed());
+        }
         let until = Instant::now() + GAME_WAIT;
         loop {
             let left = until.saturating_duration_since(Instant::now());
-            let line = self.lines.recv_timeout(left).map_err(|e| match e {
-                mpsc::RecvTimeoutError::Timeout => "The game stopped answering.",
-                mpsc::RecvTimeoutError::Disconnected => CLOSED,
-            })?;
+            let line = match self.lines.recv_timeout(left) {
+                Ok(line) => line,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err("The game stopped answering.".into())
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(self.closed()),
+            };
             // Anything else the game prints is not an answer.
             let Ok(answer) = serde_json::from_str::<Value>(&line) else {
                 continue;
@@ -766,7 +1097,30 @@ impl Game {
                 .unwrap_or_default()
                 .to_string();
             let failed = answer["result"]["isError"].as_bool().unwrap_or(true);
-            return if failed { Err(said) } else { Ok(said) };
+            return if failed {
+                Err(said)
+            } else {
+                Ok(without_sounds(said, &self.hidden))
+            };
+        }
+    }
+
+    /// Why a call got no answer: how the game ended and the last it logged.
+    fn closed(&mut self) -> String {
+        const AGAIN: &str = "Call playtest_start to open it again.";
+        // Its pipe closes a moment before it is gone.
+        let until = Instant::now() + Duration::from_secs(2);
+        while !self.gone() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let how = match self.child.try_wait() {
+            Ok(Some(status)) => format!("The game closed ({status}). {AGAIN}"),
+            _ => format!("The game closed. {AGAIN}"),
+        };
+        let log = String::from_utf8_lossy(&fs::read(&self.log).unwrap_or_default()).into_owned();
+        match end_of(log.trim(), MAX_LAST_WORDS) {
+            (_, "") => how,
+            (_, end) => format!("{how} The end of its log:\n{end}"),
         }
     }
 
@@ -787,6 +1141,7 @@ impl Drop for Game {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let _ = fs::remove_file(&self.log);
     }
 }
 
@@ -912,12 +1267,12 @@ mod tests {
         let mut cmd = Command::new("cargo");
         cmd.arg("--version");
         assert!(s
-            .run_job("a check", cmd, dir.path())
+            .run_job("a check", cmd, dir.path(), &Value::Null)
             .unwrap()
             .starts_with("cargo "));
         let mut cmd = Command::new("cargo");
         cmd.arg("no-such-command-here");
-        assert!(s.run_job("a check", cmd, dir.path()).is_err());
+        assert!(s.run_job("a check", cmd, dir.path(), &Value::Null).is_err());
 
         let mut slow = if cfg!(windows) {
             let mut c = Command::new("ping");
@@ -933,6 +1288,159 @@ mod tests {
         assert_eq!(job.wait(Duration::from_millis(100)), None);
         s.call("job_stop", &json!({ "job": job.id })).unwrap();
         assert_eq!(job.wait(Duration::ZERO), Some(false));
+    }
+
+    #[test]
+    fn a_search_names_the_file_and_line() {
+        let (_dir, s) = server();
+        let find = |text: &str| s.call("search_files", &json!({ "game": "cave", "text": text }));
+        assert_eq!(find("TWO").unwrap(), "src/lib.rs:2: two\nsrc/lib.rs:3: two");
+        assert_eq!(find("three").unwrap(), "Not found.");
+        assert!(find("").is_err());
+        let up = json!({ "game": "cave", "text": "secret", "path": ".." });
+        assert!(s.call("search_files", &up).is_err());
+    }
+
+    /// The steps a call makes, against a game that answers with `answer`.
+    fn take(args: Value, seconds: u64, answer: impl Fn(&str, &Value) -> Reply) -> Reply {
+        let until = args["until"].as_str().map(str::to_lowercase);
+        let end = Instant::now() + Duration::from_secs(seconds);
+        run_steps(&steps(&args)?, until.as_deref(), end, answer)
+    }
+
+    #[test]
+    fn steps_run_in_order_and_say_why_they_stopped() {
+        let answer = |tool: &str, args: &Value| match (tool, args["key"].as_str()) {
+            ("press", Some("enter")) => Ok("Round 2.".to_string()),
+            ("press", None) => Err("key is required".to_string()),
+            ("wait_for", _) => Ok("(not heard: \"x\")".to_string()),
+            _ => Ok("Down.".to_string()),
+        };
+        let down = json!({ "tool": "press", "key": "down" });
+        let enter = json!({ "tool": "playtest_press", "key": "enter" });
+        assert_eq!(
+            take(json!({ "steps": [down, enter] }), 60, answer).unwrap(),
+            "[1] press down\nDown.\n[2] press enter\nRound 2."
+        );
+        let until = json!({ "steps": [down, enter], "repeat": 5, "until": "round 2" });
+        let said = take(until, 60, answer).unwrap();
+        assert!(
+            said.ends_with("Stopped: heard it, at 2 of 10 steps."),
+            "{said}"
+        );
+        let miss = json!({ "steps": [{ "tool": "wait_for", "text": "x" }, down] });
+        let said = take(miss, 60, answer).unwrap();
+        assert!(
+            said.ends_with("Stopped: not heard, at 1 of 2 steps."),
+            "{said}"
+        );
+        let said = take(json!({ "steps": [{ "tool": "press" }, down] }), 60, answer).unwrap_err();
+        assert!(
+            said.ends_with("Stopped: that failed, at 1 of 2 steps."),
+            "{said}"
+        );
+        // Out of time, it still takes one step, so calling again gets on.
+        let said = take(json!({ "steps": [down], "repeat": 3 }), 0, answer).unwrap();
+        assert!(said.ends_with("after 1 of 3 steps."), "{said}");
+    }
+
+    #[test]
+    fn steps_that_cannot_run_are_refused_before_any_is_taken() {
+        let never = |_: &str, _: &Value| -> Reply { panic!("a step was taken") };
+        let down = json!({ "tool": "press", "key": "down" });
+        for args in [
+            json!({}),
+            json!({ "steps": [] }),
+            json!({ "steps": [down, { "key": "down" }] }),
+            json!({ "steps": [down, { "tool": "quit_game" }] }),
+            json!({ "steps": [down, { "tool": "write_file" }] }),
+            json!({ "steps": [down], "repeat": MAX_STEPS + 1 }),
+        ] {
+            assert!(take(args.clone(), 60, never).is_err(), "{args}");
+        }
+    }
+
+    #[test]
+    fn hidden_sounds_leave_speech_and_other_sounds() {
+        let hidden = words(&json!(["Music"]), "hide_sounds").unwrap();
+        let hide = |heard: &str| without_sounds(heard.to_string(), &hidden);
+        assert_eq!(
+            hide("The music stops.\nsound: cave/music/bass (x3)\nsound: drip"),
+            "The music stops.\nsound: drip"
+        );
+        assert_eq!(hide("sound: cave/music/bass"), "(silence)");
+        assert_eq!(hide(""), "");
+    }
+
+    #[test]
+    fn start_options_are_checked() {
+        let env = variables(&json!({ "CAVE_DAY": "2026-10-31" })).unwrap();
+        assert_eq!(env, [("CAVE_DAY".to_string(), "2026-10-31".to_string())]);
+        for bad in [
+            json!({ "A=B": "x" }),
+            json!({ "": "x" }),
+            json!({ "A": 1 }),
+            json!([]),
+        ] {
+            assert!(variables(&bad).is_err(), "{bad}");
+        }
+        assert!(words(&json!("music"), "hide_sounds").is_err());
+        assert_eq!(reply_wait(&json!({})).unwrap(), REPLY_WAIT);
+        assert_eq!(reply_wait(&json!({ "wait": 90 })).unwrap().as_secs(), 90);
+        assert_eq!(
+            reply_wait(&json!({ "wait": 999_999 })).unwrap().as_secs(),
+            MAX_REPLY_WAIT
+        );
+        assert!(reply_wait(&json!({ "wait": "long" })).is_err());
+    }
+
+    #[test]
+    fn passed_tests_are_counted_by_program() {
+        let output = "   Compiling cave v0.1.0\n     Running unittests src/lib.rs (target/debug/deps/cave-1f)\n\nrunning 2 tests\ntest a ... ok\ntest b ... ok\n\ntest result: ok. 2 passed; 0 failed; 0 ignored\n\n     Running tests/all.rs (target/debug/deps/all-2e)\ntest result: ok. 0 passed; 0 failed; 0 ignored\n   Doc-tests cave\ntest result: ok. 1 passed; 0 failed; 0 ignored\n";
+        assert_eq!(
+            tests_passed(output),
+            "Passed: 3.\n2 in unittests src/lib.rs (target/debug/deps/cave-1f)\n1 in Doc-tests cave"
+        );
+        assert!(tests_passed("test result: ok. 0 passed; 0 failed").starts_with("No tests ran."));
+    }
+
+    #[test]
+    fn a_wrong_package_lists_the_right_ones() {
+        let (dir, s) = server();
+        let toml = "[package]\nname = \"cave-run\"\nversion = \"0.1.0\"\n[workspace]\n";
+        fs::write(dir.path().join("games/cave/Cargo.toml"), toml).unwrap();
+        let test = |package: &str| {
+            let args = json!({ "game": "cave", "package": package, "wait": 0 });
+            s.call("test_game", &args)
+        };
+        assert_eq!(
+            test("mine").unwrap_err(),
+            "No package mine. Packages: cave-run"
+        );
+        // Named as its test program is, it is found.
+        assert!(!test("cave_run")
+            .unwrap_or_else(|e| e)
+            .starts_with("No package"));
+        s.close();
+    }
+
+    /// A game that crashes says so, with the end of its log.
+    #[cfg(unix)]
+    #[test]
+    fn a_game_that_closes_by_itself_says_why() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("game");
+        fs::write(&exe, "#!/bin/sh\necho \"boom on $DAY\" >&2\nexit 3\n").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        let env = [("DAY".to_string(), "Monday".to_string())];
+        let mut game = Game::open(&exe, dir.path(), &env, Vec::new()).unwrap();
+        let said = game.call("listen", &json!({})).unwrap_err();
+        assert!(said.contains("exit status: 3"), "{said}");
+        assert!(said.ends_with("boom on Monday"), "{said}");
+        let log = game.log.clone();
+        drop(game);
+        assert!(!log.exists());
     }
 
     #[test]
