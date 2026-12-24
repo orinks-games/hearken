@@ -5,7 +5,7 @@
 //! a build works on a computer set up the way the doctor asks for without
 //! any variables set by hand.
 
-#[cfg(windows)]
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -14,6 +14,14 @@ const CMAKE_MIN: (u32, u32) = (3, 24);
 /// The oldest GCC that builds Prism on Linux.
 #[cfg(target_os = "linux")]
 const GCC_MIN: u32 = 13;
+/// From this GCC on, a pointer mismatch in SDL2's bundled PipeWire code is
+/// an error. This flag makes it a warning again.
+#[cfg(target_os = "linux")]
+const GCC_STRICT: u32 = 14;
+#[cfg(target_os = "linux")]
+const GCC_STRICT_FLAG: &str = "-Wno-error=incompatible-pointer-types";
+/// Where `prism-sys` takes a prebuilt Prism from instead of building it.
+const PRISM_DIR_VAR: &str = "PRISM_LIB_DIR";
 
 /// One thing a build needs.
 struct Check {
@@ -68,7 +76,57 @@ fn checks() -> Vec<Check> {
         cmake(),
     ];
     checks.extend(platform_checks());
+    checks.extend(std::env::var_os(PRISM_DIR_VAR).map(|dir| prism_dir(&dir)));
     checks
+}
+
+/// Only checked when set: a folder left over from another build breaks the
+/// link with nothing to say why.
+fn prism_dir(dir: &OsStr) -> Check {
+    let path = Path::new(dir);
+    let holds_prism = std::fs::read_dir(path).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            name.starts_with("libprism.") || name.starts_with("prism.")
+        })
+    });
+    let found = if holds_prism {
+        Ok(path.display().to_string())
+    } else if !path.is_dir() {
+        Ok(format!(
+            "{} is not there, so hearken builds Prism from source. Unset {PRISM_DIR_VAR} \
+             before running cargo yourself.",
+            path.display()
+        ))
+    } else {
+        Err(format!(
+            "{} holds no Prism library. Unset {PRISM_DIR_VAR} to build Prism from source.",
+            path.display()
+        ))
+    };
+    Check {
+        what: "PRISM_LIB_DIR, a prebuilt Prism",
+        found,
+    }
+}
+
+/// `PRISM_LIB_DIR` when it names a folder that is not there, which no build
+/// can link from.
+fn stale_prism_dir(value: Option<OsString>) -> Option<PathBuf> {
+    value.map(PathBuf::from).filter(|dir| !dir.is_dir())
+}
+
+/// Readies a Cargo build of a game: adds [`build_env`], and leaves out a
+/// `PRISM_LIB_DIR` that points nowhere, saying so.
+pub fn prepare_build(cmd: &mut Command) {
+    cmd.envs(build_env());
+    if let Some(dir) = stale_prism_dir(std::env::var_os(PRISM_DIR_VAR)) {
+        println!(
+            "{PRISM_DIR_VAR} names {}, which is not there. Building Prism from source.",
+            dir.display()
+        );
+        cmd.env_remove(PRISM_DIR_VAR);
+    }
 }
 
 /// Rust through rustup, which reads each game's `rust-toolchain.toml` and
@@ -301,6 +359,31 @@ fn gcc_major(program: &str) -> Option<u32> {
         .ok()
 }
 
+/// `path` with `bin`, rustup's folder, in front, when nothing on it has
+/// rustup and `bin` does. An app started from a desktop often gives its
+/// programs a PATH without it, which finds no Cargo or only the system's.
+fn path_with_rustup(path: &OsStr, bin: &Path) -> Option<OsString> {
+    let rustup = format!("rustup{}", std::env::consts::EXE_SUFFIX);
+    let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
+    if dirs.iter().any(|d| d.join(&rustup).is_file()) || !bin.join(&rustup).is_file() {
+        return None;
+    }
+    std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(dirs)).ok()
+}
+
+/// Puts rustup's Cargo on this process's PATH, and so on its children's, when
+/// it is installed but not there. Call it before starting any thread.
+pub fn find_rustup() {
+    let home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".cargo")));
+    let Some(home) = home else { return };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if let Some(path) = path_with_rustup(&path, &home.join("bin")) {
+        std::env::set_var("PATH", path);
+    }
+}
+
 /// The environment a game's build gets on top of the caller's: what a
 /// computer set up as `hearken doctor` asks needs for a build to work.
 /// Nothing here replaces a variable the caller set.
@@ -328,6 +411,10 @@ pub fn build_env() -> Vec<(String, String)> {
                 env.push((linker, "gcc-13".into()));
             }
         }
+    }
+    #[cfg(target_os = "linux")]
+    if unset("CC") && unset("CFLAGS") && gcc_major("gcc").is_some_and(|v| v >= GCC_STRICT) {
+        env.push(("CFLAGS".into(), GCC_STRICT_FLAG.into()));
     }
     env
 }
@@ -377,5 +464,40 @@ mod tests {
             .iter()
             .any(|(k, _)| k == "CMAKE_POLICY_VERSION_MINIMUM");
         assert_eq!(ours, !set);
+    }
+
+    #[test]
+    fn a_prism_folder_that_is_not_there_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone");
+        assert_eq!(stale_prism_dir(None), None);
+        assert_eq!(stale_prism_dir(Some(dir.path().into())), None);
+        assert_eq!(
+            stale_prism_dir(Some(gone.clone().into())),
+            Some(gone.clone())
+        );
+
+        assert!(prism_dir(gone.as_os_str()).found.is_ok());
+        assert!(prism_dir(dir.path().as_os_str())
+            .found
+            .unwrap_err()
+            .contains("holds no Prism library"));
+        std::fs::write(dir.path().join("libprism.so"), "").unwrap();
+        assert!(prism_dir(dir.path().as_os_str()).found.is_ok());
+    }
+
+    #[test]
+    fn rustup_is_added_to_a_path_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, other) = (dir.path().join("bin"), dir.path().join("other"));
+        std::fs::create_dir_all(&bin).unwrap();
+        assert_eq!(path_with_rustup(other.as_os_str(), &bin), None);
+        let rustup = format!("rustup{}", std::env::consts::EXE_SUFFIX);
+        std::fs::write(bin.join(rustup), "").unwrap();
+        assert_eq!(
+            path_with_rustup(other.as_os_str(), &bin),
+            std::env::join_paths([&bin, &other]).ok()
+        );
+        assert_eq!(path_with_rustup(bin.as_os_str(), &other), None);
     }
 }

@@ -180,7 +180,10 @@ on its first build.
 **Linux**: GCC 13 or newer (on Ubuntu 22.04, `gcc-13` and `g++-13` beside
 the system GCC work; `hearken play` picks them up), and the development
 files for ALSA, Speech Dispatcher and SDL2's window and sound backends.
-Prism will not build without a Linux speech backend. On Debian and Ubuntu:
+Prism will not build without a Linux speech backend. With GCC 14 or newer,
+`hearken` builds set `CFLAGS=-Wno-error=incompatible-pointer-types` for
+SDL2's PipeWire code unless `CC` or `CFLAGS` is set already; set it yourself
+to run `cargo` directly. On Debian and Ubuntu:
 
 ```sh
 sudo apt install git cmake pkg-config build-essential libasound2-dev \
@@ -609,7 +612,8 @@ connect can run programs as you.
 
 When the app plays a game, the real window opens and you hear it. Its
 saves are kept apart from yours. A game needs no setup for this, and a
-release never contains it.
+release never contains it. Warnings, errors and panics the game logs, such
+as a missing sound, come with the playtest replies.
 
 ### Sealed saves
 

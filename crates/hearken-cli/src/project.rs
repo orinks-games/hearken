@@ -446,9 +446,10 @@ impl Project {
 
     fn cargo(&self, args: &[String], env: &[(&str, &str)]) -> Result<(), String> {
         println!("Building {}...", self.package);
-        let built = Command::new("cargo")
+        let mut cargo = Command::new("cargo");
+        crate::doctor::prepare_build(&mut cargo);
+        let built = cargo
             .args(args)
-            .envs(crate::doctor::build_env())
             .envs(env.iter().copied())
             .current_dir(&self.dir)
             .status()

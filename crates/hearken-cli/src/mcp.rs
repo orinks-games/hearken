@@ -31,6 +31,9 @@ use serde_json::{json, Value};
 const REPLY_WAIT: Duration = Duration::from_secs(45);
 /// A playtest call may run the game for 300 seconds; past this it hangs.
 const GAME_WAIT: Duration = Duration::from_secs(330);
+/// Lines of a game's log a reply carries at most: new warnings, or the end
+/// of the log when the game fails.
+const MAX_LOG_LINES: usize = 30;
 /// The end of a job's output a reply carries.
 const MAX_OUTPUT: usize = 12_000;
 /// Files `list_files` names at most.
@@ -62,6 +65,7 @@ const DOCS: [(&str, &str); 11] = [
 const INSTRUCTIONS: &str = "Makes games with the Hearken engine (Rust) on this computer. Read docs page readme before writing game code. Usual order: new_game, read and edit files, test_game, playtest_start and the playtest tools to play it, then release_game. Everything a player needs must be spoken or heard.";
 
 pub fn run(folder: Option<&str>) -> Result<(), String> {
+    crate::doctor::find_rustup();
     let server = Arc::new(Server::open(folder)?);
     let out = Arc::new(Mutex::new(std::io::stdout()));
     for line in std::io::stdin().lock().lines() {
@@ -180,14 +184,15 @@ impl Server {
             "list_files" => self.list_files(args),
             "read_file" => {
                 let path = self.file(args)?;
-                let text = read_text(&path)?;
+                let text = read_text(&path, text(args, "path")?)?;
                 Ok(page(&text, args))
             }
             "write_file" => self.write_file(args),
             "edit_file" => self.edit_file(args),
             "test_game" => {
                 let mut cmd = Command::new("cargo");
-                cmd.arg("test").envs(crate::doctor::build_env());
+                cmd.arg("test");
+                crate::doctor::prepare_build(&mut cmd);
                 if let Some(filter) = args["filter"].as_str() {
                     // After `--`, so a filter can never be read as a Cargo option.
                     cmd.args(["--", filter]);
@@ -287,6 +292,12 @@ impl Server {
             Some(path) => inside(&game, path)?,
             None => game.clone(),
         };
+        if !from.is_dir() {
+            let path = args["path"].as_str().unwrap_or_default();
+            return Err(format!(
+                "There is no folder {path} in the game. Call list_files without a path."
+            ));
+        }
         let mut found = Vec::new();
         let mut folders = vec![from];
         while let Some(dir) = folders.pop() {
@@ -324,16 +335,17 @@ impl Server {
     fn write_file(&self, args: &Value) -> Reply {
         let path = self.file(args)?;
         let content = text(args, "content")?;
+        let failed = |e| format!("Could not write {}: {e}", args["path"]);
         if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            fs::create_dir_all(dir).map_err(failed)?;
         }
-        fs::write(&path, content).map_err(|e| e.to_string())?;
+        fs::write(&path, content).map_err(failed)?;
         Ok(format!("Wrote {} lines.", content.lines().count()))
     }
 
     fn edit_file(&self, args: &Value) -> Reply {
         let path = self.file(args)?;
-        let raw = read_text(&path)?;
+        let raw = read_text(&path, text(args, "path")?)?;
         let (old, new) = (text(args, "old_text")?, text(args, "new_text")?);
         // Match and write in the file's own line endings.
         let crlf = raw.contains("\r\n");
@@ -349,7 +361,8 @@ impl Server {
         match raw.matches(old.as_str()).count() {
             _ if old.is_empty() => Err("old_text is empty.".into()),
             1 => {
-                fs::write(&path, raw.replacen(&old, &fit(new), 1)).map_err(|e| e.to_string())?;
+                fs::write(&path, raw.replacen(&old, &fit(new), 1))
+                    .map_err(|e| format!("Could not write {}: {e}", args["path"]))?;
                 Ok("Changed.".into())
             }
             0 => Err("old_text is not in the file. Read the file again.".into()),
@@ -437,8 +450,13 @@ impl Server {
         };
         match job.wait(REPLY_WAIT) {
             None => {
+                let reply = format!(
+                    "Still building (job {}). Call playtest_start again. Last line: {}",
+                    job.id,
+                    job.output().lines().next_back().unwrap_or("none yet")
+                );
                 playtest.build = Some((name, job));
-                return Ok("Still building. Call playtest_start again.".into());
+                return Ok(reply);
             }
             Some(false) => return Err(job.output()),
             Some(true) => {}
@@ -541,10 +559,20 @@ fn plain(path: PathBuf) -> PathBuf {
     }
 }
 
-fn read_text(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|e| format!("Could not read it: {e}"))?;
-    String::from_utf8(bytes)
-        .map_err(|e| format!("That is not a text file ({} bytes).", e.into_bytes().len()))
+/// The text of the file at `path`, which the call named `name`.
+fn read_text(path: &Path, name: &str) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            format!("There is no file {name} in the game. See list_files.")
+        }
+        _ => format!("Could not read {name}: {e}"),
+    })?;
+    String::from_utf8(bytes).map_err(|e| {
+        format!(
+            "{name} is not a text file ({} bytes).",
+            e.into_bytes().len()
+        )
+    })
 }
 
 fn docs(args: &Value) -> Reply {
@@ -566,6 +594,9 @@ fn page(body: &str, args: &Value) -> String {
     let lines: Vec<&str> = body.lines().skip(from - 1).take(limit).collect();
     if lines.len() == total {
         return lines.join("\n");
+    }
+    if lines.is_empty() {
+        return format!("(No line {from}. There are {total}.)");
     }
     let to = from - 1 + lines.len();
     format!("{}\n\n(Lines {from} to {to} of {total}.)", lines.join("\n"))
@@ -697,25 +728,53 @@ impl Drop for Job {
     }
 }
 
+/// The warnings, errors and panics among a game's log lines, the latest
+/// [`MAX_LOG_LINES`] of them.
+fn troubles(log: &str) -> Vec<&str> {
+    let mut found: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains(" WARN ") || l.contains(" ERROR ") || l.contains("panicked at"))
+        .collect();
+    found.drain(..found.len().saturating_sub(MAX_LOG_LINES));
+    found
+}
+
+/// The last [`MAX_LOG_LINES`] lines of `log`.
+fn tail(log: &str) -> Vec<&str> {
+    let lines: Vec<&str> = log.lines().collect();
+    lines[lines.len().saturating_sub(MAX_LOG_LINES)..].to_vec()
+}
+
 /// A game open for a playtest: its agent server, over its own stdio.
 struct Game {
     child: Child,
     input: ChildStdin,
     lines: Receiver<String>,
     next: u64,
+    /// The game's standard error, in a file so a full pipe can't stall it.
+    log: PathBuf,
+    /// How much of the log replies have covered.
+    seen: usize,
 }
 
 impl Game {
     fn open(exe: &Path, dir: &Path) -> Result<Game, String> {
+        let log = scratch("game", "log");
+        let errors = File::options()
+            .write(true)
+            .create_new(true)
+            .open(&log)
+            .map_err(|e| format!("Could not make the game's log: {e}"))?;
         let mut cmd = Command::new(exe);
         cmd.arg("--agent-server")
             .current_dir(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Could not start the game: {e}"))?;
+            .stderr(errors);
+        let mut child = cmd.spawn().map_err(|e| {
+            let _ = fs::remove_file(&log);
+            format!("Could not start the game: {e}")
+        })?;
         let input = child.stdin.take().ok_or("The game has no input.")?;
         let output = child.stdout.take().ok_or("The game has no output.")?;
         let (send, lines) = mpsc::channel();
@@ -731,10 +790,41 @@ impl Game {
             input,
             lines,
             next: 0,
+            log,
+            seen: 0,
         })
     }
 
+    /// The game's answer, with what its log says about trouble: the new
+    /// warnings and errors, or the end of it when the game is gone or silent.
     fn call(&mut self, tool: &str, args: &Value) -> Reply {
+        let (mut reply, answered) = match self.ask(tool, args) {
+            Ok(reply) => (reply, true),
+            Err(why) => (Err(why), false),
+        };
+        let bytes = fs::read(&self.log).unwrap_or_default();
+        let new = bytes.get(self.seen..).unwrap_or_default();
+        // Whole lines only, unless this is the last look.
+        let end = if answered {
+            new.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1)
+        } else {
+            new.len()
+        };
+        self.seen += end;
+        let new = String::from_utf8_lossy(if answered { &new[..end] } else { &bytes });
+        let lines = if answered { troubles(&new) } else { tail(&new) };
+        if !lines.is_empty() {
+            let text = match &mut reply {
+                Ok(text) | Err(text) => text,
+            };
+            text.push_str("\n\nFrom the game's log:\n");
+            text.push_str(&lines.join("\n"));
+        }
+        reply
+    }
+
+    /// One call to the game. The outer error is the game not answering.
+    fn ask(&mut self, tool: &str, args: &Value) -> Result<Reply, String> {
         const CLOSED: &str = "The game closed. Call playtest_start to open it again.";
         self.next += 1;
         let args = if args.is_object() {
@@ -766,7 +856,7 @@ impl Game {
                 .unwrap_or_default()
                 .to_string();
             let failed = answer["result"]["isError"].as_bool().unwrap_or(true);
-            return if failed { Err(said) } else { Ok(said) };
+            return Ok(if failed { Err(said) } else { Ok(said) });
         }
     }
 
@@ -787,6 +877,7 @@ impl Drop for Game {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let _ = fs::remove_file(&self.log);
     }
 }
 
@@ -943,5 +1034,47 @@ mod tests {
             "b\n\n(Lines 2 to 2 of 3.)"
         );
         assert!(docs(&json!({ "page": "readme" })).unwrap().contains("# "));
+    }
+
+    #[test]
+    fn errors_name_the_file_or_folder() {
+        let (_dir, s) = server();
+        let ask = |tool: &str, path: &str| {
+            s.call(tool, &json!({ "game": "cave", "path": path }))
+                .unwrap_err()
+        };
+        assert!(ask("read_file", "src/none.rs").contains("no file src/none.rs"));
+        assert!(ask("list_files", "sounds").contains("no folder sounds"));
+        assert!(ask("list_files", "src/lib.rs").contains("no folder src/lib.rs"));
+        assert_eq!(
+            page("a\nb", &json!({ "offset": 9 })),
+            "(No line 9. There are 2.)"
+        );
+    }
+
+    #[test]
+    fn a_log_gives_its_troubles() {
+        let log = "[t INFO  a] fine\n[t WARN  hearken_audio::pool] sound x is missing\n\
+                   thread 'main' panicked at src/lib.rs:1:1:\n[t ERROR a] bad\n";
+        assert_eq!(troubles(log).len(), 3);
+        assert_eq!(tail(&"line\n".repeat(99)).len(), MAX_LOG_LINES);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_game_that_dies_says_why() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("game.sh");
+        fs::write(
+            &exe,
+            "#!/bin/sh\nread line\necho 'no sounds folder' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut game = Game::open(&exe, dir.path()).unwrap();
+        let err = game.call("listen", &json!({})).unwrap_err();
+        assert!(err.contains("The game closed"), "{err}");
+        assert!(err.contains("no sounds folder"), "{err}");
     }
 }
