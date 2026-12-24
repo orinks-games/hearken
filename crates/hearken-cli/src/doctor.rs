@@ -117,15 +117,23 @@ fn stale_prism_dir(value: Option<OsString>) -> Option<PathBuf> {
 }
 
 /// Readies a Cargo build of a game: adds [`build_env`], and leaves out a
-/// `PRISM_LIB_DIR` that points nowhere, saying so.
-pub fn prepare_build(cmd: &mut Command) {
+/// `PRISM_LIB_DIR` that points nowhere.
+/// Returns what to tell the caller when it left `PRISM_LIB_DIR` out. The
+/// caller says it its own way: the MCP server must not print to stdout.
+pub fn prepare_build(cmd: &mut Command) -> Option<String> {
     cmd.envs(build_env());
-    if let Some(dir) = stale_prism_dir(std::env::var_os(PRISM_DIR_VAR)) {
-        println!(
-            "{PRISM_DIR_VAR} names {}, which is not there. Building Prism from source.",
-            dir.display()
-        );
-        cmd.env_remove(PRISM_DIR_VAR);
+    let dir = stale_prism_dir(std::env::var_os(PRISM_DIR_VAR))?;
+    cmd.env_remove(PRISM_DIR_VAR);
+    Some(format!(
+        "{PRISM_DIR_VAR} names {}, which is not there. Building Prism from source.",
+        dir.display()
+    ))
+}
+
+/// [`prepare_build`], saying on stdout what it left out, for the command line.
+pub fn prepare_build_cli(cmd: &mut Command) {
+    if let Some(note) = prepare_build(cmd) {
+        println!("{note}");
     }
 }
 
@@ -362,13 +370,41 @@ fn gcc_major(program: &str) -> Option<u32> {
 /// `path` with `bin`, rustup's folder, in front, when nothing on it has
 /// rustup and `bin` does. An app started from a desktop often gives its
 /// programs a PATH without it, which finds no Cargo or only the system's.
-fn path_with_rustup(path: &OsStr, bin: &Path) -> Option<OsString> {
+fn path_with_rustup(path: Option<&OsStr>, bin: &Path) -> Option<OsString> {
     let rustup = format!("rustup{}", std::env::consts::EXE_SUFFIX);
-    let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
+    // With no PATH, a program is looked for on the system's default one.
+    let path = path
+        .filter(|p| !p.is_empty())
+        .map_or_else(default_path, OsStr::to_os_string);
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
     if dirs.iter().any(|d| d.join(&rustup).is_file()) || !bin.join(&rustup).is_file() {
         return None;
     }
     std::env::join_paths(std::iter::once(bin.to_path_buf()).chain(dirs)).ok()
+}
+
+/// The PATH a program started without one is looked for on.
+fn default_path() -> OsString {
+    #[cfg(unix)]
+    {
+        // What looking up a program with no PATH uses on Linux and macOS.
+        "/usr/bin:/bin".into()
+    }
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let root = PathBuf::from(root);
+        std::env::join_paths([
+            root.join("system32"),
+            root.clone(),
+            root.join("system32/Wbem"),
+        ])
+        .unwrap_or_default()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        OsString::new()
+    }
 }
 
 /// Puts rustup's Cargo on this process's PATH, and so on its children's, when
@@ -378,8 +414,8 @@ pub fn find_rustup() {
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|h| h.join(".cargo")));
     let Some(home) = home else { return };
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    if let Some(path) = path_with_rustup(&path, &home.join("bin")) {
+    let path = std::env::var_os("PATH");
+    if let Some(path) = path_with_rustup(path.as_deref(), &home.join("bin")) {
         std::env::set_var("PATH", path);
     }
 }
@@ -413,10 +449,23 @@ pub fn build_env() -> Vec<(String, String)> {
         }
     }
     #[cfg(target_os = "linux")]
-    if unset("CC") && unset("CFLAGS") && gcc_major("gcc").is_some_and(|v| v >= GCC_STRICT) {
+    if unset("CC") && !cflags_set() && gcc_major("gcc").is_some_and(|v| v >= GCC_STRICT) {
         env.push(("CFLAGS".into(), GCC_STRICT_FLAG.into()));
     }
     env
+}
+
+/// Whether the caller set C flags for C builds, under any name the `cc`
+/// crate reads, so adding `CFLAGS` would change nothing but rebuild them.
+#[cfg(target_os = "linux")]
+fn cflags_set() -> bool {
+    std::env::vars_os().any(|(name, _)| {
+        let name = name.to_string_lossy();
+        matches!(name.as_ref(), "CFLAGS" | "TARGET_CFLAGS" | "HOST_CFLAGS")
+            || name.starts_with("CFLAGS_")
+            || name.starts_with("HOST_CFLAGS_")
+            || name.starts_with("TARGET_CFLAGS_")
+    })
 }
 
 /// The first line `program args` prints, when it runs.
@@ -491,13 +540,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (bin, other) = (dir.path().join("bin"), dir.path().join("other"));
         std::fs::create_dir_all(&bin).unwrap();
-        assert_eq!(path_with_rustup(other.as_os_str(), &bin), None);
+        assert_eq!(path_with_rustup(Some(other.as_os_str()), &bin), None);
         let rustup = format!("rustup{}", std::env::consts::EXE_SUFFIX);
         std::fs::write(bin.join(rustup), "").unwrap();
         assert_eq!(
-            path_with_rustup(other.as_os_str(), &bin),
+            path_with_rustup(Some(other.as_os_str()), &bin),
             std::env::join_paths([&bin, &other]).ok()
         );
-        assert_eq!(path_with_rustup(bin.as_os_str(), &other), None);
+        assert_eq!(path_with_rustup(Some(bin.as_os_str()), &other), None);
+        // No PATH: rustup's folder goes in front of the default one, with no
+        // empty entry, which would mean the current folder.
+        let mut want = vec![bin.clone()];
+        want.extend(std::env::split_paths(&default_path()));
+        for none in [None, Some(OsStr::new(""))] {
+            assert_eq!(
+                path_with_rustup(none, &bin),
+                std::env::join_paths(&want).ok()
+            );
+        }
     }
 }
