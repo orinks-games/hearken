@@ -120,6 +120,21 @@ impl Recording {
                 ..
             } => ("down", *key, *mods),
             InputEvent::KeyUp { key, mods } => ("up", *key, *mods),
+            InputEvent::ControllerButtonDown {
+                button,
+                repeat: false,
+                ..
+            } => {
+                let name = crate::bindings::PadChord::plain(*button).saved();
+                return self.line(clock, &format!("{who} pad down: {name}"));
+            }
+            InputEvent::ControllerButtonUp { button, .. } => {
+                let name = crate::bindings::PadChord::plain(*button).saved();
+                return self.line(clock, &format!("{who} pad up: {name}"));
+            }
+            InputEvent::ControllerAxis { axis, value, .. } => {
+                return self.line(clock, &format!("{who} pad axis: {axis:?} {value}"));
+            }
             _ => return,
         };
         let name = Chord { key, mods }

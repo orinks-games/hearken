@@ -126,7 +126,7 @@ mod http {
     /// How long connecting may take.
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-    /// HTTPS through ureq, with the system's certificates.
+    /// HTTPS through ureq, with the bundled root certificates.
     pub struct HttpFetch {
         small: ureq::Agent,
         download: ureq::Agent,

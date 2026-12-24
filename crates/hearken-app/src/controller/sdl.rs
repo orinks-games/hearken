@@ -20,6 +20,16 @@ impl PadDevice for SdlPad {
     fn attached(&self) -> bool {
         self.controller.attached()
     }
+
+    fn rumble(&mut self, low: u16, high: u16, duration_ms: u32) {
+        // A pad without motors answers with an error, which is not worth a
+        // log line every frame.
+        let _ = self.controller.set_rumble(low, high, duration_ms);
+    }
+
+    fn stop_rumble(&mut self) {
+        let _ = self.controller.set_rumble(0, 0, 0);
+    }
 }
 
 /// The game controller subsystem. Dropping it quits the subsystem.
@@ -47,6 +57,19 @@ impl PadSubsystem for SdlPadSubsystem {
                 log::debug!("Could not open controller at slot {index}: {e}");
                 None
             }
+        }
+    }
+}
+
+/// SDL hints that let PlayStation 4 and 5 pads rumble the way Xbox pads
+/// do. Set before SDL starts; one already set in the environment wins.
+pub fn enable_playstation_rumble() {
+    for name in [
+        "SDL_JOYSTICK_HIDAPI_PS4_RUMBLE",
+        "SDL_JOYSTICK_HIDAPI_PS5_RUMBLE",
+    ] {
+        if std::env::var_os(name).is_none() {
+            sdl2::hint::set(name, "1");
         }
     }
 }

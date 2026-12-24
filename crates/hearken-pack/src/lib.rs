@@ -1,19 +1,17 @@
-//! A game's sounds in one encrypted file.
+//! Encrypted game audio. The default is a single pack. With
+//! [`write_grouped`], `sounds.pak` is a small encrypted catalog and each
+//! top-level folder has its own encrypted pack. [`Pack::open`] reads both.
 //!
-//! `hearken release` can ship a game's `sounds` folder as `sounds.pak`
-//! instead: every sound, and the list of their names, encrypted and
-//! authenticated with ChaCha20-Poly1305 under a key made fresh for that
-//! release and built into its program. A player who opens the zip sees one
-//! file they cannot play or list, so a game's secrets are not spoiled by
-//! browsing its folder, and any byte they change is caught: a changed index
-//! fails to open, and a changed sound fails to play.
+//! ChaCha20-Poly1305 protects both names and audio. Each release has a
+//! fresh key built into its program. A grouped release uses that key for
+//! the catalog, which lists the keys to the individual v2 packs. Unchanged
+//! packs are byte-identical between releases of the same game. A damaged
+//! index fails to open, and a changed sound fails to play.
 //!
-//! This stops casual looking, not a determined person: the key is inside
-//! the program they were given, and anyone willing to dig it out of the
-//! binary can read the pack. No scheme that lets the game play its own
-//! sounds on the player's computer can do better than that.
+//! This discourages casual browsing. A determined player with the program
+//! and its key can extract the audio.
 //!
-//! The file:
+//! Each v2 pack has this layout.
 //!
 //! ```text
 //! "HKPK"  version = 2 (1 byte)  3 reserved bytes  index length (u32 LE)
@@ -30,6 +28,9 @@
 //!
 //! A key is a sound's path under the folder without its extension, with `/`
 //! between folders: the same key the engine asks the loose folder for.
+
+mod grouped;
+pub use grouped::write_grouped;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -104,10 +105,20 @@ pub struct Written {
 
 /// Packs every sound under `dir` into `out` with `key`.
 pub fn write(dir: &Path, out: &Path, key: &[u8; 32]) -> io::Result<Written> {
+    let (sounds, written) = collect(dir)?;
+    write_part(&sounds, out, key, None)?;
+    Ok(written)
+}
+
+type Sound = (String, PathBuf, u64);
+
+fn collect(dir: &Path) -> io::Result<(Vec<Sound>, Written)> {
     let mut found: HashMap<String, (usize, PathBuf)> = HashMap::new();
     let mut written = Written::default();
     let mut files = Vec::new();
     walk(dir, &mut files)?;
+    // Make ties between equal-ranked extensions reproducible too.
+    files.sort();
     for path in files {
         let rel = path.strip_prefix(dir).unwrap_or(&path);
         let ext = rel
@@ -141,12 +152,21 @@ pub fn write(dir: &Path, out: &Path, key: &[u8; 32]) -> io::Result<Written> {
     }
     sounds.sort_by(|a, b| a.0.cmp(&b.0));
     written.others.sort();
+    written.sounds = sounds.len();
+    Ok((sounds, written))
+}
 
+fn write_part(
+    sounds: &[Sound],
+    out: &Path,
+    key: &[u8; 32],
+    hashes: Option<&[[u8; 32]]>,
+) -> io::Result<()> {
     let mut index = Vec::new();
     index.extend_from_slice(INDEX_MAGIC);
     index.extend_from_slice(&(sounds.len() as u32).to_le_bytes());
     let mut offset = 0u64;
-    for (name, _, len) in &sounds {
+    for (name, _, len) in sounds {
         let name_len = u16::try_from(name.len())
             .map_err(|_| io::Error::other(format!("{name} is too long a name to pack")))?;
         index.extend_from_slice(&name_len.to_le_bytes());
@@ -171,7 +191,9 @@ pub fn write(dir: &Path, out: &Path, key: &[u8; 32]) -> io::Result<Written> {
     file.write_all(&index)?;
     for (n, (name, path, len)) in sounds.iter().enumerate() {
         let data = std::fs::read(path)?;
-        if data.len() as u64 != *len {
+        if data.len() as u64 != *len
+            || hashes.is_some_and(|expected| expected[n] != grouped::digest(&data))
+        {
             return Err(io::Error::other(format!(
                 "{} changed while it was packed",
                 path.display()
@@ -179,9 +201,7 @@ pub fn write(dir: &Path, out: &Path, key: &[u8; 32]) -> io::Result<Written> {
         }
         file.write_all(&seal(key, n as u64 + 1, name.as_bytes(), &data)?)?;
     }
-    file.flush()?;
-    written.sounds = sounds.len();
-    Ok(written)
+    file.flush()
 }
 
 /// Every file under `dir`, in no particular order. A missing `dir` has
@@ -204,6 +224,7 @@ fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
 }
 
 struct Entry {
+    source: usize,
     nonce: u64,
     offset: u64,
     len: u64,
@@ -211,10 +232,14 @@ struct Entry {
 
 /// An open pack: its index read, its sounds read when asked for.
 pub struct Pack {
+    sources: Vec<Source>,
+    entries: HashMap<String, Entry>,
+}
+
+struct Source {
     file: File,
     key: [u8; 32],
     data_start: u64,
-    entries: HashMap<String, Entry>,
 }
 
 impl Pack {
@@ -222,8 +247,18 @@ impl Pack {
     /// the one it was written with, or any byte of its header or index was
     /// changed, or it was cut short or added to.
     pub fn open(path: &Path, key: &[u8; 32]) -> io::Result<Pack> {
-        let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
         let mut file = File::open(path)?;
+        let mut magic = [0; 4];
+        file.read_exact(&mut magic)?;
+        if magic == grouped::MAGIC {
+            return grouped::open_catalog(file, path, key);
+        }
+        file.rewind()?;
+        Self::open_part(file, key)
+    }
+
+    fn open_part(mut file: File, key: &[u8; 32]) -> io::Result<Pack> {
+        let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
         let mut header = [0u8; HEADER_LEN as usize];
         file.read_exact(&mut header)
             .map_err(|_| bad("not a sound pack"))?;
@@ -234,6 +269,9 @@ impl Pack {
             return Err(bad("a sound pack of a version this build cannot read"));
         }
         let index_len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+        if index_len as u64 > file.metadata()?.len().saturating_sub(HEADER_LEN) {
+            return Err(bad("a cut-short sound pack"));
+        }
         let mut index = vec![0u8; index_len];
         file.read_exact(&mut index)
             .map_err(|_| bad("a cut-short sound pack"))?;
@@ -263,6 +301,7 @@ impl Pack {
             entries.insert(
                 name,
                 Entry {
+                    source: 0,
                     nonce: n as u64 + 1,
                     offset,
                     len,
@@ -274,9 +313,11 @@ impl Pack {
             return Err(bad("a sound pack cut short or added to"));
         }
         Ok(Pack {
-            file,
-            key: *key,
-            data_start,
+            sources: vec![Source {
+                file,
+                key: *key,
+                data_start,
+            }],
             entries,
         })
     }
@@ -310,10 +351,13 @@ impl Pack {
             return Ok(None);
         };
         let mut data = vec![0u8; entry.len as usize];
-        self.file
-            .seek(SeekFrom::Start(self.data_start + entry.offset))?;
-        self.file.read_exact(&mut data)?;
+        let source = &mut self.sources[entry.source];
+        source
+            .file
+            .seek(SeekFrom::Start(source.data_start + entry.offset))?;
+        source.file.read_exact(&mut data)?;
         Ok(Some(Sealed {
+            source: entry.source,
             nonce: entry.nonce,
             key: key.into(),
             bytes: data.into(),
@@ -323,8 +367,12 @@ impl Pack {
     /// A sealed sound's file, decrypted. Fails with `InvalidData` when the
     /// sound's bytes were changed or moved.
     pub fn unseal(&self, sealed: &Sealed) -> io::Result<Vec<u8>> {
+        let source = self
+            .sources
+            .get(sealed.source)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "sound from another pack"))?;
         open(
-            &self.key,
+            &source.key,
             sealed.nonce,
             sealed.key.as_bytes(),
             &sealed.bytes,
@@ -341,6 +389,7 @@ impl Pack {
 /// One sound from a pack, still encrypted. Cheap to clone.
 #[derive(Clone)]
 pub struct Sealed {
+    source: usize,
     nonce: u64,
     key: std::sync::Arc<str>,
     bytes: std::sync::Arc<[u8]>,
@@ -471,7 +520,7 @@ mod tests {
         write(dir.path(), &out, &key).unwrap();
         let mut pack = Pack::open(&out, &key).unwrap();
         let (a, b) = (&pack.entries["a"], &pack.entries["b"]);
-        let start = pack.data_start as usize;
+        let start = pack.sources[0].data_start as usize;
         let (a_at, b_at, len) = (
             start + a.offset as usize,
             start + b.offset as usize,

@@ -31,6 +31,18 @@ fn staged(root: &Path) -> (PathBuf, PathBuf, Install, PathBuf) {
     let new = staging.join("unpacked\\g");
     fs::create_dir_all(&new).unwrap();
     fs::write(new.join("data.txt"), b"new").unwrap();
+    // Reproduce an archive entry with a preserved timestamp. Both versions
+    // are three bytes long, so a metadata-only copy would skip this change.
+    let modified = fs::metadata(game.join("data.txt"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(new.join("data.txt"))
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
     fs::write(new.join("sounds.pak"), b"new sounds").unwrap();
     fs::copy(quick_program(), new.join("my-game.exe")).unwrap();
     let install = Install::Folder {
@@ -80,6 +92,52 @@ fn the_windows_script_really_updates_a_folder() {
     assert!(log.contains("the update is in"), "{log}");
     assert_eq!(recover_interrupted(&install).unwrap(), Recovery::Nothing);
     assert!(!game.join(APPLY_LOG).exists());
+}
+
+/// Both kinds of folder install, updated by the real Windows script from
+/// one archive that is portable: each keeps its kind, its own marker and
+/// its saves.
+#[test]
+fn one_archive_updates_each_kind_to_its_own_kind_on_windows() {
+    use crate::extract::tests::zip_file;
+    use crate::install::PORTABLE_MARKER;
+    let program = fs::read(quick_program()).unwrap();
+    for portable in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir_all(game.join("saves")).unwrap();
+        fs::write(game.join("saves/progress.json"), b"mine").unwrap();
+        fs::write(game.join("my-game.exe"), b"old program").unwrap();
+        if portable {
+            fs::write(game.join(PORTABLE_MARKER), b"mine").unwrap();
+        }
+        let archive = dir.path().join("my-game-1.1.0-windows-x64.zip");
+        zip_file(
+            &archive,
+            &[
+                ("my-game-1.1.0-windows-x64/my-game.exe", program.as_slice()),
+                ("my-game-1.1.0-windows-x64/portable.txt", b"shipped"),
+            ],
+        );
+        let install = Install::Folder {
+            dir: game.clone(),
+            exe: "my-game.exe".into(),
+        };
+        let staging = crate::install::make_staging_dir_in(dir.path(), "my-game").unwrap();
+        let staged =
+            crate::install::stage(&archive, &staging, &install, crate::Limits::default(), None)
+                .unwrap();
+        let script =
+            write_apply_script(&staged, &install, &staging, 999_999_999, Os::Windows).unwrap();
+        run(&script);
+        assert_eq!(fs::read(game.join("my-game.exe")).unwrap(), program);
+        assert_eq!(game.join(PORTABLE_MARKER).exists(), portable, "{portable}");
+        if portable {
+            assert_eq!(fs::read(game.join(PORTABLE_MARKER)).unwrap(), b"mine");
+        }
+        assert_eq!(fs::read(game.join("saves/progress.json")).unwrap(), b"mine");
+        assert!(!game.join(JOURNAL).exists());
+    }
 }
 
 /// A file held open for a few seconds after the game is gone (antivirus

@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::l10n::{self, po, Catalog, Translator, ENGLISH};
 
@@ -61,28 +61,92 @@ pub fn override_folders(game_root: Option<&Path>, data_dir: Option<&Path>) -> Ve
         .collect()
 }
 
-/// Catalog text for `code`: the first `{code}.po` in `folders`, else a
-/// built-in entry from `built_in`.
+/// Catalog text for `code`: the first `{code}.po` in `folders` laid over
+/// the built-in entry from `built_in`, or either one alone.
+///
+/// A dropped-in file only replaces the lines it translates: every line it
+/// leaves empty, marks fuzzy or does not have keeps its built-in
+/// translation, so a translator can test a file that covers part of the
+/// game, or one from an older release.
 pub fn catalog_text<'a>(
     folders: &[PathBuf],
     code: &str,
     built_in: &[(&str, &'a str)],
 ) -> Option<Cow<'a, str>> {
+    let base = built_in
+        .iter()
+        .find(|(known, _)| *known == code)
+        .map(|(_, text)| *text);
     for folder in folders {
         let path = folder.join(format!("{code}.po"));
         match std::fs::read_to_string(&path) {
             Ok(text) => {
                 log::info!("Using the translation file {}", path.display());
-                return Some(Cow::Owned(text));
+                return Some(match base {
+                    Some(base) => Cow::Owned(layer(base, &text)),
+                    None => Cow::Owned(text),
+                });
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => log::warn!("Could not read {}: {err}", path.display()),
         }
     }
-    built_in
+    base.map(Cow::Borrowed)
+}
+
+/// `over`'s translations laid over `base`'s, as PO text: `base`'s lines in
+/// their order, each replaced by `over`'s translation where it has one,
+/// then the lines only `over` has. The header is `over`'s when it has one.
+/// When `over` does not parse, it is returned as it is, so loading reports
+/// the broken line the translator needs to fix.
+fn layer(base: &str, over: &str) -> String {
+    let Ok(over_entries) = po::parse(over) else {
+        return over.to_string();
+    };
+    let Ok(base_entries) = po::parse(base) else {
+        return over.to_string();
+    };
+    let usable = |entry: &po::PoEntry| {
+        !entry.msgid.is_empty()
+            && !entry.msgstr.is_empty()
+            && !entry.is_fuzzy()
+            && entry.msgctxt.is_none()
+    };
+    let header = |entries: &[po::PoEntry]| {
+        entries
+            .iter()
+            .find(|entry| entry.msgid.is_empty() && entry.msgctxt.is_none())
+            .map(|entry| entry.msgstr.clone())
+            .filter(|header| !header.trim().is_empty())
+    };
+    let mut replaced: std::collections::HashMap<&str, &str> = over_entries
         .iter()
-        .find(|(known, _)| *known == code)
-        .map(|(_, text)| Cow::Borrowed(*text))
+        .filter(|entry| usable(entry))
+        .map(|entry| (entry.msgid.as_str(), entry.msgstr.as_str()))
+        .collect();
+    let mut out = String::new();
+    let mut push = |msgid: &str, msgstr: &str| {
+        out.push_str("msgid ");
+        out.push_str(&po::quote(msgid));
+        out.push_str("\nmsgstr ");
+        out.push_str(&po::quote(msgstr));
+        out.push_str("\n\n");
+    };
+    if let Some(head) = header(&over_entries).or_else(|| header(&base_entries)) {
+        push("", &head);
+    }
+    for entry in base_entries.iter().filter(|entry| usable(entry)) {
+        let msgstr = replaced
+            .remove(entry.msgid.as_str())
+            .unwrap_or(entry.msgstr.as_str());
+        push(&entry.msgid, msgstr);
+    }
+    for entry in over_entries.iter().filter(|entry| usable(entry)) {
+        if let Some(msgstr) = replaced.remove(entry.msgid.as_str()) {
+            push(&entry.msgid, msgstr);
+        }
+    }
+    out
 }
 
 /// A translator for `code`, falling back to English when there is no usable
@@ -187,21 +251,87 @@ pub fn discover_languages(folders: &[PathBuf], built_in: &[(&str, &str)]) {
 /// Language codes a Settings row should offer: English, then every discovered
 /// language whose catalog translates at least one line.
 pub fn offered_codes(folders: &[PathBuf], built_in: &[(&str, &str)]) -> Vec<&'static str> {
+    offered_codes_by(folders, built_in, |code, text| translates_any(code, &text))
+}
+
+/// [`offered_codes`] for catalogs built into the game. Whether a built-in
+/// catalog translates anything is worked out once per run and remembered,
+/// because reading every catalog takes about a second and the Settings
+/// screen asks each time it opens. A drop-in file in `folders` is still read
+/// every time, so a translator's edits show without a restart.
+pub fn offered_codes_built_in(
+    folders: &[PathBuf],
+    built_in: &'static [(&'static str, &'static str)],
+) -> Vec<&'static str> {
+    offered_codes_by(folders, built_in, |code, text| match text {
+        Cow::Borrowed(text) => built_in_translates(code, text),
+        Cow::Owned(text) => translates_any(code, &text),
+    })
+}
+
+/// Work out in the background which built-in catalogs translate anything,
+/// so the first [`offered_codes_built_in`] (the Settings screen) has the
+/// answer ready instead of reading every catalog while the player waits.
+pub fn warm_built_in(built_in: &'static [(&'static str, &'static str)]) {
+    if built_in.iter().all(|(code, _)| *code == ENGLISH) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("hearken-l10n-warm".into())
+        .spawn(move || {
+            for (code, text) in built_in {
+                if *code != ENGLISH {
+                    built_in_translates(code, text);
+                }
+            }
+        });
+    if let Err(err) = spawned {
+        log::warn!("Could not check the translations ahead of time: {err}");
+    }
+}
+
+fn offered_codes_by<'a>(
+    folders: &[PathBuf],
+    built_in: &[(&str, &'a str)],
+    translates: impl Fn(&str, Cow<'a, str>) -> bool,
+) -> Vec<&'static str> {
     discover_languages(folders, built_in);
     let mut codes = vec![ENGLISH];
     for lang in l10n::languages() {
         if lang.code == ENGLISH {
             continue;
         }
-        let text = catalog_text(folders, lang.code, built_in);
-        let count = text
-            .and_then(|text| Catalog::from_po(lang.code, &text).ok())
-            .map_or(0, |catalog| catalog.len());
-        if count > 0 {
+        if catalog_text(folders, lang.code, built_in)
+            .is_some_and(|text| translates(lang.code, text))
+        {
             codes.push(lang.code);
         }
     }
     codes
+}
+
+/// True when `text` reads as a catalog with at least one translated line.
+fn translates_any(code: &str, text: &str) -> bool {
+    Catalog::from_po(code, text).is_ok_and(|catalog| !catalog.is_empty())
+}
+
+/// [`translates_any`] for a built-in catalog, remembered by the text's
+/// address: a `'static` catalog never moves or changes.
+fn built_in_translates(code: &str, text: &'static str) -> bool {
+    type Key = (usize, usize);
+    static KNOWN: Mutex<Vec<(Key, bool)>> = Mutex::new(Vec::new());
+    let key = (text.as_ptr() as usize, text.len());
+    let known = |list: &Vec<(Key, bool)>| list.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+    if let Some(answer) = KNOWN.lock().ok().and_then(|list| known(&list)) {
+        return answer;
+    }
+    let answer = translates_any(code, text);
+    if let Ok(mut list) = KNOWN.lock() {
+        if known(&list).is_none() {
+            list.push((key, answer));
+        }
+    }
+    answer
 }
 
 /// Shared translator handle used by Hearken's `Ctx`.
@@ -231,6 +361,73 @@ mod tests {
         write_catalog(&game.path().join("lang"), "es", "Desde el juego.");
         let text = catalog_text(&folders, "es", &[]).expect("catalog");
         assert!(text.contains("Desde el juego."), "{text}");
+    }
+
+    #[test]
+    fn built_in_offers_stay_right_when_remembered() {
+        static BUILT_IN: &[(&str, &str)] = &[
+            (
+                "es",
+                "msgid \"\"\nmsgstr \"\"\n\nmsgid \"New screen.\"\nmsgstr \"Pantalla nueva.\"\n",
+            ),
+            (
+                "fr",
+                "msgid \"\"\nmsgstr \"\"\n\nmsgid \"New screen.\"\nmsgstr \"\"\n",
+            ),
+        ];
+        warm_built_in(BUILT_IN);
+        let first = offered_codes_built_in(&[], BUILT_IN);
+        assert!(first.contains(&"es"), "{first:?}");
+        assert!(
+            !first.contains(&"fr"),
+            "an empty catalog is not offered: {first:?}"
+        );
+        assert_eq!(offered_codes_built_in(&[], BUILT_IN), first);
+        assert_eq!(offered_codes(&[], BUILT_IN), first);
+        // A drop-in file is read fresh, so a translator's new line shows.
+        let game = tempfile::tempdir().expect("game");
+        let folders = override_folders(Some(game.path()), None);
+        write_catalog(&game.path().join("lang"), "fr", "Nouvel écran.");
+        assert!(offered_codes_built_in(&folders, BUILT_IN).contains(&"fr"));
+    }
+
+    #[test]
+    fn dropped_file_only_replaces_lines_it_translates() {
+        static BUILT_IN: &[(&str, &str)] = &[(
+            "es",
+            "msgid \"\"\nmsgstr \"Language: es\\n\"\n\n\
+             msgid \"New screen.\"\nmsgstr \"Pantalla nueva.\"\n\n\
+             msgid \"Old door.\"\nmsgstr \"Puerta vieja.\"\n\n\
+             msgid \"Score {n}.\"\nmsgstr \"Puntos: {n}.\"\n\n\
+             msgid \"Quiet room.\"\nmsgstr \"Sala tranquila.\"\n",
+        )];
+        let game = tempfile::tempdir().expect("game");
+        let folder = game.path().join("lang");
+        std::fs::create_dir_all(&folder).expect("lang folder");
+        std::fs::write(
+            folder.join("es.po"),
+            "msgid \"\"\nmsgstr \"X-Language-Name: Spanish\\n\"\n\n\
+             msgid \"New screen.\"\nmsgstr \"Otra pantalla.\"\n\n\
+             msgid \"Old door.\"\nmsgstr \"\"\n\n\
+             #, fuzzy\nmsgid \"Quiet room.\"\nmsgstr \"Cuarto mudo.\"\n\n\
+             msgid \"Score {n}.\"\nmsgstr \"{n} puntos.\"\n\n\
+             msgid \"Brand new line.\"\nmsgstr \"Línea nueva.\"\n",
+        )
+        .expect("catalog written");
+        let folders = override_folders(Some(game.path()), None);
+        let tr = load_translator("es", &folders, BUILT_IN, None);
+        // Its own lines win, line and template alike.
+        assert_eq!(tr.translate("New screen."), "Otra pantalla.");
+        assert_eq!(tr.translate("Score 5."), "5 puntos.");
+        assert_eq!(tr.translate("Brand new line."), "Línea nueva.");
+        // Empty, fuzzy and missing lines keep the built-in translation.
+        assert_eq!(tr.translate("Old door."), "Puerta vieja.");
+        assert_eq!(tr.translate("Quiet room."), "Sala tranquila.");
+        let text = catalog_text(&folders, "es", BUILT_IN).expect("catalog");
+        assert_eq!(
+            po::header_field(&text, "X-Language-Name").as_deref(),
+            Some("Spanish")
+        );
     }
 
     #[test]

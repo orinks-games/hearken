@@ -28,12 +28,16 @@ pub struct FakeVoiceState {
     pub voice: Option<usize>,
     /// `(text, interrupt)` in the order spoken, `output` and `speak` alike.
     pub spoken: Vec<(String, bool)>,
+    /// Texts synthesized through `speak_to_memory`, in order.
+    pub spoken_to_memory: Vec<String>,
     /// Text sent to the braille display, in order.
     pub brailled: Vec<String>,
     pub stop_calls: u32,
     /// When set, every `output`/`speak` fails the way a quit screen reader
     /// fails.
     pub fail_output: bool,
+    /// When set, `speak_to_memory` fails.
+    pub fail_speak_to_memory: bool,
     /// When set, `braille` fails while speech still works: a screen reader
     /// whose display just unplugged.
     pub fail_braille: bool,
@@ -185,6 +189,24 @@ impl VoiceBackend for FakeVoice {
             return Err(Self::failure());
         }
         state.spoken.push((text.to_string(), interrupt));
+        Ok(())
+    }
+
+    fn speak_to_memory(
+        &mut self,
+        text: &str,
+        on_audio: &mut (dyn FnMut(&[f32], u32, u32) + Send),
+    ) -> Result<(), prismer::Error> {
+        {
+            let mut state = self.state.borrow_mut();
+            if !state.features.supports_speak_to_memory || state.fail_speak_to_memory {
+                return Err(Self::failure());
+            }
+            state.spoken_to_memory.push(text.to_string());
+        }
+        // Emit a small deterministic mono buffer at 16 kHz so panned playback
+        // tests can inspect the resulting stereo frames.
+        on_audio(&[0.5, 0.5, 0.5, 0.5], 1, 16_000);
         Ok(())
     }
 

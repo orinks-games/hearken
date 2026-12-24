@@ -11,15 +11,21 @@
 //! a screen, so a second pad, or a pad that delivers a press twice, can
 //! never fire an action twice.
 //!
+//! Rumble lives in [`rumble`]: the manager ticks the mixer every frame and
+//! passes its answer to the bound pad.
+//!
 //! Extracted from Freight Fate (commit c5d3ef8d), `controller.rs`, without
-//! its analog pedal, wheel and clutch state or its rumble.
+//! its analog pedal, wheel and clutch state.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::input::{ControllerAxis, ControllerButton, InputEvent};
 
 pub mod fakes;
+pub mod rumble;
 pub mod sdl;
+
+use rumble::{to_motor, Effect, MotorCommand, Rumble, RumbleState};
 
 /// What the app says when the bound pad goes away.
 pub const CONTROLLER_DISCONNECTED: &str =
@@ -29,6 +35,14 @@ pub const CONTROLLER_DISCONNECTED: &str =
 pub const STICK_DEADZONE: f64 = 0.10;
 pub const TRIGGER_DEADZONE: f64 = 0.04;
 pub const AXIS_MAX: f64 = 32767.0;
+
+/// A stick direction or a trigger counts as a button pressed once it passes
+/// the press point and released once it falls back under the release
+/// point, so a stick resting near the edge never flickers.
+pub const STICK_PRESS: f64 = 0.60;
+pub const STICK_RELEASE: f64 = 0.35;
+pub const TRIGGER_PRESS: f64 = 0.50;
+pub const TRIGGER_RELEASE: f64 = 0.25;
 
 /// Held D-pad left or right auto-repeats, for adjusting a setting.
 pub const REPEAT_DELAY_S: f64 = 0.30; // wait before the first repeat
@@ -71,11 +85,15 @@ impl RepeatTimer {
         self.button
     }
 
-    /// A D-pad left/right press starts the clock; other buttons are ignored.
+    /// A D-pad (or left stick) left/right press starts the clock; other
+    /// buttons are ignored.
     pub fn press(&mut self, button: ControllerButton) {
         if matches!(
             button,
-            ControllerButton::DPadLeft | ControllerButton::DPadRight
+            ControllerButton::DPadLeft
+                | ControllerButton::DPadRight
+                | ControllerButton::LeftStickLeft
+                | ControllerButton::LeftStickRight
         ) {
             self.button = Some(button);
             self.countdown = REPEAT_DELAY_S;
@@ -124,6 +142,13 @@ pub trait PadDevice {
     fn attached(&self) -> bool {
         true
     }
+    /// Run the motors (SDL's 0 to 65535) for `duration_ms`, replacing the
+    /// last call. A pad without motors ignores it.
+    fn rumble(&mut self, _low: u16, _high: u16, _duration_ms: u32) {}
+    /// Silence the motors.
+    fn stop_rumble(&mut self) {
+        self.rumble(0, 0, 0);
+    }
 }
 
 /// The controller subsystem.
@@ -159,6 +184,13 @@ impl Pad {
         match self {
             Pad::Unbound => None,
             Pad::Provisional { device, .. } | Pad::Bound { device, .. } => Some(device.as_ref()),
+        }
+    }
+
+    fn device_mut(&mut self) -> Option<&mut (dyn PadDevice + 'static)> {
+        match self {
+            Pad::Unbound => None,
+            Pad::Provisional { device, .. } | Pad::Bound { device, .. } => Some(device.as_mut()),
         }
     }
 
@@ -199,6 +231,15 @@ pub struct ControllerManager {
     /// Each axis past its deadzone: -1.0 to 1.0, triggers 0.0 to 1.0.
     axes: HashMap<ControllerAxis, f64>,
     repeat: RepeatTimer,
+    /// The stick directions and triggers pressed as buttons now.
+    sticks_down: HashSet<ControllerButton>,
+    /// Presses and releases made from the sticks and triggers, waiting for
+    /// the app to take them with [`ControllerManager::take_stick_events`].
+    stick_events: Vec<InputEvent>,
+    /// The player's rumble setting; rumble runs only while this and
+    /// `enabled` are both on.
+    rumble_on: bool,
+    rumble: Rumble,
     /// Brought up only once controllers are on, so a player with them off
     /// never has a pad enumerated or bound.
     subsystem: Option<Box<dyn PadSubsystem>>,
@@ -220,6 +261,10 @@ impl ControllerManager {
             modifier: false,
             axes: HashMap::new(),
             repeat: RepeatTimer::default(),
+            sticks_down: HashSet::new(),
+            stick_events: Vec::new(),
+            rumble_on: true,
+            rumble: Rumble::new(enabled),
             subsystem: None,
             factory,
         };
@@ -319,6 +364,7 @@ impl ControllerManager {
             log::debug!(target: PAD_TARGET, "{from} -> {to}");
         }
         self.pad = pad;
+        self.rumble.set_pad(self.connected());
     }
 
     /// Confirms the provisional binding, on `id` when the event stream
@@ -339,6 +385,7 @@ impl ControllerManager {
 
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
+        self.apply_rumble_enabled();
         if enabled {
             self.init_subsystem();
         } else {
@@ -394,6 +441,10 @@ impl ControllerManager {
     }
 
     fn close_controller(&mut self) {
+        if let Some(device) = self.pad.device_mut() {
+            device.stop_rumble();
+        }
+        self.rumble.clear();
         self.set_pad(Pad::Unbound);
         self.buttons_down.clear();
     }
@@ -424,10 +475,13 @@ impl ControllerManager {
     /// is in the background, and a button remembered as down would make the
     /// next real press look like a duplicate.
     pub fn release_all(&mut self) {
+        self.stop_rumble();
         self.modifier = false;
         self.repeat.clear();
         self.buttons_down.clear();
         self.axes.clear();
+        self.sticks_down.clear();
+        self.stick_events.clear();
     }
 
     // -- reads ------------------------------------------------------------------
@@ -463,6 +517,78 @@ impl ControllerManager {
             self.axes.get(&axis).copied().unwrap_or(0.0)
         } else {
             0.0
+        }
+    }
+
+    // -- rumble ---------------------------------------------------------------
+
+    /// The player's rumble setting.
+    pub fn rumble_on(&self) -> bool {
+        self.rumble_on
+    }
+
+    /// Turn rumble on or off (the player's setting). Off stops the motors
+    /// at once.
+    pub fn set_rumble(&mut self, on: bool) {
+        self.rumble_on = on;
+        self.apply_rumble_enabled();
+    }
+
+    fn apply_rumble_enabled(&mut self) {
+        let command = self.rumble.set_enabled(self.enabled && self.rumble_on);
+        self.drive(command);
+    }
+
+    /// Where the rumble is: off, no pad, still or running.
+    pub fn rumble_state(&self) -> RumbleState {
+        self.rumble.state()
+    }
+
+    /// The names of the effects running now, one-shots then holds.
+    pub fn rumble_running(&self) -> Vec<&'static str> {
+        self.rumble.running()
+    }
+
+    /// Play a one-shot rumble effect.
+    pub fn rumble(&mut self, effect: Effect) {
+        self.rumble.play(effect);
+    }
+
+    /// Keep the continuous effect `name` going at `low` and `high` (0..1);
+    /// call it every frame. It lapses a few frames after the calls stop.
+    pub fn hold_rumble(&mut self, name: &'static str, low: f64, high: f64) {
+        self.rumble.hold(name, low, high);
+    }
+
+    /// End the continuous effect `name` now.
+    pub fn release_rumble(&mut self, name: &'static str) {
+        self.rumble.release(name);
+    }
+
+    /// Drop every effect and silence the motors: a pause, a screen change,
+    /// the window losing focus.
+    pub fn stop_rumble(&mut self) {
+        let command = self.rumble.clear();
+        self.drive(command);
+    }
+
+    /// The `[rumble]` lines since the last call, for `Ctx::changes`.
+    pub fn take_rumble_notes(&mut self) -> Vec<String> {
+        self.rumble.take_notes()
+    }
+
+    fn drive(&mut self, command: MotorCommand) {
+        let Some(device) = self.pad.device_mut() else {
+            return;
+        };
+        match command {
+            MotorCommand::Leave => {}
+            MotorCommand::Run {
+                low,
+                high,
+                duration_ms,
+            } => device.rumble(to_motor(low), to_motor(high), duration_ms),
+            MotorCommand::Stop => device.stop_rumble(),
         }
     }
 
@@ -584,11 +710,94 @@ impl ControllerManager {
             self.last_used = InputDevice::Controller;
         }
         self.axes.insert(axis, value);
+        self.stick_buttons(axis);
     }
 
-    /// The frame's repeats of a held D-pad left or right, as presses marked
-    /// `repeat`.
+    /// Turn the stick or trigger `axis` belongs to into button presses and
+    /// releases: each stick's four directions and each trigger are inputs
+    /// of their own. A direction presses only while it is the stronger of
+    /// its stick's two axes, so a stick pushed a little off straight never
+    /// presses two directions at once.
+    fn stick_buttons(&mut self, axis: ControllerAxis) {
+        use ControllerAxis as Ax;
+        use ControllerButton as B;
+        let mut want = Vec::new();
+        match axis {
+            Ax::TriggerLeft => want.push((B::LeftTrigger, self.axis_value(Ax::TriggerLeft), 0.0)),
+            Ax::TriggerRight => {
+                want.push((B::RightTrigger, self.axis_value(Ax::TriggerRight), 0.0))
+            }
+            Ax::LeftX | Ax::LeftY | Ax::RightX | Ax::RightY => {
+                let left = matches!(axis, Ax::LeftX | Ax::LeftY);
+                let (x, y) = if left {
+                    (self.axis_value(Ax::LeftX), self.axis_value(Ax::LeftY))
+                } else {
+                    (self.axis_value(Ax::RightX), self.axis_value(Ax::RightY))
+                };
+                let [up, down, l, r] = if left {
+                    [
+                        B::LeftStickUp,
+                        B::LeftStickDown,
+                        B::LeftStickLeft,
+                        B::LeftStickRight,
+                    ]
+                } else {
+                    [
+                        B::RightStickUp,
+                        B::RightStickDown,
+                        B::RightStickLeft,
+                        B::RightStickRight,
+                    ]
+                };
+                // SDL's Y axis grows downward.
+                want.push((up, -y, x.abs()));
+                want.push((down, y, x.abs()));
+                want.push((l, -x, y.abs()));
+                want.push((r, x, y.abs()));
+            }
+        }
+        let instance_id = self.instance_id().unwrap_or(0);
+        for (button, push, across) in want {
+            let trigger = matches!(button, B::LeftTrigger | B::RightTrigger);
+            let (press, release) = if trigger {
+                (TRIGGER_PRESS, TRIGGER_RELEASE)
+            } else {
+                (STICK_PRESS, STICK_RELEASE)
+            };
+            let down = self.sticks_down.contains(&button);
+            if down && push < release {
+                self.sticks_down.remove(&button);
+                self.stick_events.push(InputEvent::ControllerButtonUp {
+                    button,
+                    instance_id,
+                });
+            } else if !down && push >= press && push > across {
+                self.sticks_down.insert(button);
+                self.stick_events.push(InputEvent::ControllerButtonDown {
+                    button,
+                    instance_id,
+                    repeat: false,
+                });
+            }
+        }
+    }
+
+    fn axis_value(&self, axis: ControllerAxis) -> f64 {
+        self.axes.get(&axis).copied().unwrap_or(0.0)
+    }
+
+    /// The presses and releases the sticks and triggers made since the last
+    /// call, for the app to hand back to [`Self::process_event`] like any
+    /// button's.
+    pub fn take_stick_events(&mut self) -> Vec<InputEvent> {
+        std::mem::take(&mut self.stick_events)
+    }
+
+    /// Drives the rumble for the frame, and returns the frame's repeats of
+    /// a held D-pad left or right, as presses marked `repeat`.
     pub fn tick(&mut self, dt: f64) -> Vec<InputEvent> {
+        let command = self.rumble.tick(dt);
+        self.drive(command);
         if !self.active() {
             return Vec::new();
         }

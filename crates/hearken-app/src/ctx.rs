@@ -6,10 +6,11 @@ use hearken_speech::SpeechSink;
 use std::sync::Arc;
 
 use crate::bindings::KeyBindings;
+use crate::controller::rumble::Effect;
 use crate::controller::{ControllerManager, InputDevice};
 use crate::game::Game;
 use crate::held_keys::HeldKeys;
-use crate::input::InputEvent;
+use crate::input::{InputEvent, Key};
 use crate::paths::Paths;
 use crate::settings::Settings;
 use crate::sound::{SoundConfig, UiSound, UiSounds, BUS_LABELS};
@@ -57,6 +58,12 @@ pub struct Ctx<G: Game> {
     pub rooms: hearken_rooms::Rooms,
     #[cfg(feature = "online")]
     room_notices: Vec<hearken_rooms::Notice>,
+    /// Chat: lines sent and not yet answered, and the read-back place.
+    #[cfg(feature = "online")]
+    pub(crate) chat: crate::chat::ChatState,
+    /// The lobby's notices this session (see [`crate::lobby`]).
+    #[cfg(feature = "online")]
+    pub(crate) lobby: crate::lobby::LobbyState,
     /// The game's updates (see [`crate::updates`]): what the check at start
     /// found, and the way to check and install.
     #[cfg(feature = "update")]
@@ -68,6 +75,9 @@ pub struct Ctx<G: Game> {
     /// The game's Discord status (see [`crate::discord`]). Dormant unless
     /// the game offers it and `run` started it.
     pub discord: crate::discord::Discord,
+    /// Apple Game Center on iPhone and iPad (see [`crate::game_center`]).
+    /// Dormant unless the game offers it and `run` started it on iOS.
+    pub game_center: crate::game_center::GameCenter,
     /// Which keys are down now, for a screen that polls instead of reacting
     /// to presses.
     pub held: HeldKeys,
@@ -77,8 +87,24 @@ pub struct Ctx<G: Game> {
     /// The game's controls, with the player's changes. Change them through
     /// `KeyBindings::set_chord` and friends, then `save_bindings`.
     pub bindings: KeyBindings<G::Action>,
+    /// The player's controller keys: which keyboard key a free pad input
+    /// presses. Change them with `PadKeys::set`, then `save_pad_keys`.
+    pub pad_keys: crate::pad_keys::PadKeys,
+    /// The top screen's own controller keys (`State::pad_keys`), set by
+    /// the app before each frame's input.
+    pub(crate) screen_pad_keys: &'static [crate::pad_keys::PadKey],
+    /// The nearest screen's own controller keys, from the top of the stack
+    /// down: what Settings lists as the game's while it is open over play.
+    pub(crate) stack_pad_keys: &'static [crate::pad_keys::PadKey],
+    /// The key each pad button pressed as it went down, so its release lets
+    /// go of the same key whatever changed in between.
+    pub(crate) pad_held: Vec<(crate::input::ControllerButton, Key)>,
+    /// The touch screen: whether the player is on it, and the hold in
+    /// progress.
+    pub(crate) touch: crate::touch::TouchState,
     pub running: bool,
-    /// Every line spoken this run, newest last. Event lines start `[event] `.
+    /// Recorded lines this run, newest last. Excludes `say_private`.
+    /// Event lines start `[event] `.
     pub transcript: Vec<String>,
     /// Lines spoken this run, counting those `transcript` has let go.
     pub said: u64,
@@ -96,6 +122,11 @@ pub struct Ctx<G: Game> {
     pub(crate) screen: &'static str,
     /// The screen whose take is recording (`begin_take`), if any.
     pub(crate) take_owner: Option<&'static str>,
+    /// Where on the stack the take's owner last stood.
+    take_slot: Option<usize>,
+    /// Screens that may stand in the owner's place without dropping its
+    /// take ([`Ctx::lend_take`]); empty unless lent.
+    take_lent: &'static [&'static str],
     pub frame: u64,
     /// Seconds since the run started, the sum of every frame's `dt`.
     pub clock: f64,
@@ -114,6 +145,9 @@ pub struct Ctx<G: Game> {
     pub(crate) commentary: Option<Box<dyn crate::commentary::Commentary<G>>>,
     /// Set while `queued_speech` runs: `say` queues instead of interrupting.
     hold_interrupt: bool,
+    /// Set while a screen passed through enters (`push_quiet`): nothing
+    /// it says is spoken or kept.
+    pub(crate) hush: bool,
     /// Whether this run has said `language::ENGLISH_ONLY_VOICE`.
     pub(crate) told_english_only: bool,
     /// What the voice could speak when the language was last loaded: when
@@ -128,8 +162,10 @@ impl<G: Game> Ctx<G> {
         paths: Paths,
         game: G::Data,
     ) -> Self {
-        let controller = ControllerManager::detached(settings.controller.enabled);
+        let mut controller = ControllerManager::detached(settings.controller.enabled);
+        controller.set_rumble(settings.controller.rumble);
         let bindings = KeyBindings::from_saved(&settings.bindings);
+        let pad_keys = crate::pad_keys::PadKeys::from_saved(&settings.controller.keys);
         let sound = G::sound();
         let ui_sounds = sound.ui.clone();
         let delivery = Delivery::new(sound.pacer, G::verbosity());
@@ -161,6 +197,10 @@ impl<G: Game> Ctx<G> {
             rooms,
             #[cfg(feature = "online")]
             room_notices: Vec::new(),
+            #[cfg(feature = "online")]
+            chat: Default::default(),
+            #[cfg(feature = "online")]
+            lobby: Default::default(),
             #[cfg(feature = "update")]
             updates: crate::updates::Updates::new(G::updates()),
             #[cfg(feature = "report")]
@@ -168,6 +208,7 @@ impl<G: Game> Ctx<G> {
             speech,
             translator: Arc::new(Translator::english()),
             discord: crate::discord::Discord::dormant(),
+            game_center: crate::game_center::GameCenter::dormant(),
             settings,
             vault,
             paths,
@@ -175,6 +216,14 @@ impl<G: Game> Ctx<G> {
             held: HeldKeys::default(),
             controller,
             bindings,
+            pad_keys,
+            screen_pad_keys: &[],
+            stack_pad_keys: &[],
+            pad_held: Vec::new(),
+            touch: crate::touch::TouchState {
+                active: crate::platform::MOBILE && !crate::platform::hardware_keyboard(),
+                ..Default::default()
+            },
             running: true,
             transcript: Vec::new(),
             said: 0,
@@ -183,6 +232,8 @@ impl<G: Game> Ctx<G> {
             changed: 0,
             screen: "none",
             take_owner: None,
+            take_slot: None,
+            take_lent: &[],
             frame: 0,
             clock: 0.0,
             audio: Audio::silent(),
@@ -193,6 +244,7 @@ impl<G: Game> Ctx<G> {
             pending: Vec::new(),
             commentary: None,
             hold_interrupt: false,
+            hush: false,
             told_english_only: false,
             language_fit: None,
         };
@@ -275,7 +327,15 @@ impl<G: Game> Ctx<G> {
     #[cfg(feature = "online")]
     pub(crate) fn update_online(&mut self) {
         if self.online.update() {
+            // The account changed; the chat, notice and shown settings are
+            // the player's.
+            let kept = self.settings.online.clone();
             self.settings.online = self.online.saved();
+            self.settings.online.chat = kept.chat;
+            self.settings.online.notices = kept.notices;
+            self.settings.online.show = kept.show;
+            self.settings.online.shown_told = kept.shown_told;
+            self.settings.online.chat_rules = kept.chat_rules;
             self.save_settings();
         }
         self.rooms
@@ -283,6 +343,9 @@ impl<G: Game> Ctx<G> {
         let notices = self.rooms.update();
         if self.rooms.was_signed_out() {
             self.online.signed_out_elsewhere();
+        }
+        if let Some(chat) = self.chat_config() {
+            self.update_chat(&notices, &chat);
         }
         self.room_notices.extend(notices);
         if self.room_notices.len() > MAX_ROOM_NOTICES {
@@ -374,6 +437,18 @@ impl<G: Game> Ctx<G> {
         self.speak(text.into(), false);
     }
 
+    /// Speak player-entered text verbatim, including the usual braille
+    /// projection, without copying it into the transcript or session log.
+    /// This does not suppress a screen reader's own speech history.
+    pub fn say_private(&mut self, text: &str, interrupt: bool) {
+        if self.hush || text.trim().is_empty() {
+            return;
+        }
+        let interrupt = interrupt && !self.hold_interrupt;
+        self.speech.say(text, interrupt);
+        self.delivery.project_main(text, interrupt);
+    }
+
     /// Read a settings change back through the voice it changed, so a new
     /// speech rate is heard at that rate; on the main channel when no voice
     /// can be adjusted that way. `setting` is a key such as `"speech_rate"`.
@@ -400,7 +475,7 @@ impl<G: Game> Ctx<G> {
     }
 
     fn speak(&mut self, text: String, interrupt: bool) {
-        if text.trim().is_empty() {
+        if self.hush || text.trim().is_empty() {
             return;
         }
         let text = self.tr(&text);
@@ -462,6 +537,8 @@ impl<G: Game> Ctx<G> {
         let from = self.audio.take_state();
         self.audio.begin_take(buses);
         self.take_owner = Some(self.screen);
+        self.take_slot = None;
+        self.take_lent = &[];
         self.note_take(from, TakeState::Recording);
     }
 
@@ -470,10 +547,25 @@ impl<G: Game> Ctx<G> {
         let from = self.audio.take_state();
         let take = self.audio.end_take();
         self.take_owner = None;
+        self.take_lent = &[];
         if take.is_some() {
             self.note_take(from, TakeState::Ended);
         }
         take
+    }
+
+    /// Lets the take outlive its owner leaving the stack, for a game whose
+    /// run screen hands over to screens of its own between rounds (an
+    /// upgrade menu, a route menu) and comes back as a new screen of the
+    /// same name. While one of `screens` stands where the owner stood, the
+    /// take is held, as under a pause menu; when a screen with the owner's
+    /// name is back on top it records again, so the whole run is one take.
+    /// Anything else in that place drops it, as before. Call it before the
+    /// owner leaves; it lasts until the owner is back or the take ends.
+    pub fn lend_take(&mut self, screens: &'static [&'static str]) {
+        if self.take_owner.is_some() {
+            self.take_lent = screens;
+        }
     }
 
     /// Where the take recorder is: idle with no take.
@@ -490,6 +582,21 @@ impl<G: Game> Ctx<G> {
             return;
         };
         let from = self.audio.take_state();
+        if let Some(at) = stack.iter().rposition(|s| *s == owner) {
+            self.take_slot = Some(at);
+            self.take_lent = &[];
+        } else if self
+            .take_slot
+            .and_then(|at| stack.get(at))
+            .is_some_and(|s| self.take_lent.contains(s))
+        {
+            self.audio.hold_take(true);
+            let to = self.audio.take_state();
+            if from != to {
+                self.note_take(from, to);
+            }
+            return;
+        }
         if !stack.contains(&owner) {
             log::warn!(target: hearken_audio::take::TARGET, "{owner} left without ending its take; dropped");
             self.audio.end_take();
@@ -508,7 +615,36 @@ impl<G: Game> Ctx<G> {
         self.note_change(format!("[take] {} -> {}", from.name(), to.name()));
     }
 
-    fn note_change(&mut self, line: String) {
+    /// Play a one-shot rumble on the controller, such as
+    /// [`Effect::thump`]. Felt only while a pad is bound and the player has
+    /// rumble on; every request is kept in `changes` as `[rumble] thump`,
+    /// so a recording shows it either way.
+    pub fn rumble(&mut self, effect: Effect) {
+        self.controller.rumble(effect);
+    }
+
+    /// Keep the continuous rumble `name` going at `low` (left grip) and
+    /// `high` (right grip), 0.0 to 1.0. Call it every frame its cause
+    /// lasts; it stops on its own a few frames after the calls stop.
+    pub fn hold_rumble(&mut self, name: &'static str, low: f64, high: f64) {
+        self.controller.hold_rumble(name, low, high);
+    }
+
+    /// Stop every rumble now: a pause, a run ending early.
+    pub fn stop_rumble(&mut self) {
+        self.controller.stop_rumble();
+    }
+
+    /// Moves the rumble's `[rumble]` lines into `changes`. The app calls it
+    /// every frame.
+    pub(crate) fn note_rumble(&mut self) {
+        for line in self.controller.take_rumble_notes() {
+            log::debug!(target: crate::controller::rumble::RUMBLE_TARGET, "{line}");
+            self.note_change(line);
+        }
+    }
+
+    pub(crate) fn note_change(&mut self, line: String) {
         self.changes.push(line);
         self.changed += 1;
         if self.changes.len() > CHANGES_CAP {
@@ -577,6 +713,36 @@ impl<G: Game> Ctx<G> {
         self.save_settings();
     }
 
+    /// Save the controller keys after a change.
+    pub fn save_pad_keys(&mut self) {
+        self.pad_keys.store(&mut self.settings.controller.keys);
+        self.save_settings();
+    }
+
+    /// The controller keys the nearest screen in play gives, under any
+    /// Settings or menu screen open over it.
+    pub fn stack_pad_keys(&self) -> &'static [crate::pad_keys::PadKey] {
+        self.stack_pad_keys
+    }
+
+    /// `key` as a prompt names it: on the controller, the pad input that
+    /// presses it on this screen ("the right trigger"), else the key
+    /// itself ("R").
+    pub fn key_name(&self, key: Key) -> String {
+        if self.controller.device() == InputDevice::Controller {
+            if let Some(chord) = self.pad_keys.input_for(key, self.screen_pad_keys) {
+                if self
+                    .bindings
+                    .pad_action_for(chord.button, chord.modified)
+                    .is_none()
+                {
+                    return chord.spoken();
+                }
+            }
+        }
+        crate::bindings::key_spoken_name(key)
+    }
+
     /// The game action a key press or pad button means, by the player's
     /// bindings. `None` for anything else, and for a press no action has.
     pub fn action_for(&self, event: &InputEvent) -> Option<G::Action> {
@@ -585,22 +751,87 @@ impl<G: Game> Ctx<G> {
             InputEvent::ControllerButtonDown { button, .. } => self
                 .bindings
                 .pad_action_for(*button, self.controller.modifier()),
+            InputEvent::Gesture { gesture, .. } => self.bindings.gesture_action_for(*gesture),
             _ => None,
         }
+    }
+
+    /// The game action whose held gesture just ended: the fingers of a
+    /// swipe and hold lifted. `None` for anything else. A key coming up
+    /// reads through `InputEvent::KeyUp` as before.
+    pub fn action_released(&self, event: &InputEvent) -> Option<G::Action> {
+        match event {
+            InputEvent::GestureEnd { gesture } => self.bindings.gesture_action_for(*gesture),
+            _ => None,
+        }
+    }
+
+    /// Whether prompts should name gestures: the player touched the screen
+    /// last, or this is a phone or tablet and no key or button has been
+    /// pressed yet with no keyboard connected.
+    pub fn uses_touch(&self) -> bool {
+        self.touch.active
+    }
+
+    /// Tells the game which control the player is on, for a test or a game
+    /// with its own input path.
+    pub fn set_uses_touch(&mut self, on: bool) {
+        self.touch.active = on;
+    }
+
+    /// The swipe and hold in progress, if any.
+    pub fn held_gesture(&self) -> Option<crate::touch::Gesture> {
+        self.touch.held
+    }
+
+    /// `keys` or `touch`, whichever the player is on: for help and prompts
+    /// that name a control the engine cannot name itself.
+    pub fn keys_or_touch<'a>(&self, keys: &'a str, touch: &'a str) -> &'a str {
+        if self.uses_touch() {
+            touch
+        } else {
+            keys
+        }
+    }
+
+    /// Play a haptic on a phone, unless the player turned haptics off.
+    pub fn haptic(&mut self, kind: crate::touch::Haptic) {
+        if self.settings.touch.haptics {
+            // Tests read this; in play it only keeps the latest few.
+            if self.touch.haptics.len() >= 64 {
+                self.touch.haptics.remove(0);
+            }
+            self.touch.haptics.push(kind);
+            crate::platform::haptic(kind);
+        }
+    }
+
+    /// The haptics played since the last call, for tests.
+    pub fn take_haptics(&mut self) -> Vec<crate::touch::Haptic> {
+        std::mem::take(&mut self.touch.haptics)
     }
 
     /// Whether `action`'s key or pad button is held down right now.
     pub fn action_held(&self, action: G::Action) -> bool {
         self.bindings.pressed(&self.held, action)
+            || self
+                .touch
+                .held
+                .is_some_and(|gesture| self.bindings.gesture_action_for(gesture) == Some(action))
             || self.bindings.pad_chords(action).iter().any(|chord| {
                 self.controller.is_down(chord.button)
                     && (!chord.modified || self.controller.modifier())
             })
     }
 
-    /// `action`'s control as a prompt names it: the pad button while the
-    /// player is on a controller and the action has one, else the key.
+    /// `action`'s control as a prompt names it: its gesture while the
+    /// player is on the touch screen and the action has one ("double
+    /// tap"), the pad button while the player is on a controller and the
+    /// action has one, else the key.
     pub fn control_name(&self, action: G::Action) -> String {
+        if self.uses_touch() && !self.bindings.gestures(action).is_empty() {
+            return self.bindings.gesture_spoken(action);
+        }
         if self.controller.device() == InputDevice::Controller
             && !self.bindings.pad_chords(action).is_empty()
         {
@@ -610,8 +841,36 @@ impl<G: Game> Ctx<G> {
         }
     }
 
+    /// How to use `action`, as the start of a sentence: "Press Space",
+    /// "Press the A button", or on the touch screen "Double tap", "Flick
+    /// down with two fingers", "Swipe up and hold". Write prompts with this
+    /// rather than "Press {control_name}", which reads wrong for a gesture.
+    pub fn control_prompt(&self, action: G::Action) -> String {
+        match self.bindings.gestures(action).into_iter().next() {
+            Some(gesture) if self.uses_touch() => gesture.instruction(),
+            _ => format!("Press {}", self.control_name(action)),
+        }
+    }
+
     pub fn push(&mut self, screen: impl State<G> + 'static) {
         self.pending.push(StackOp::Push(Box::new(screen)));
+    }
+
+    /// Runs `f`, and every screen it pushes is one the player only passes
+    /// through, such as a game's title on the way to one of its tables
+    /// pushed straight after: it enters without saying anything, and
+    /// speaks again once revealed.
+    pub fn passing_through(&mut self, f: impl FnOnce(&mut Self)) {
+        let from = self.pending.len();
+        f(self);
+        for op in self.pending.iter_mut().skip(from) {
+            if matches!(op, StackOp::Push(_)) {
+                let StackOp::Push(screen) = std::mem::replace(op, StackOp::Pop) else {
+                    unreachable!()
+                };
+                *op = StackOp::PushQuiet(screen);
+            }
+        }
     }
 
     /// Close the top screen. The screen revealed announces itself afresh.

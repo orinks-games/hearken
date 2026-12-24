@@ -158,6 +158,11 @@ pub struct MenuCore<S, G: Game> {
 pub const DEFAULT_INTRO_HELP: &str =
     "Up and Down move, Enter chooses, Escape goes back, F2 stops speech.";
 
+/// What a menu with no help of its own says while the player is on the
+/// touch screen.
+pub const TOUCH_INTRO_HELP: &str = "Flick right or left to move and double tap to choose. \
+     Flick down with two fingers to go back. Tap with two fingers to stop speech.";
+
 impl<S, G: Game> MenuCore<S, G> {
     pub fn new(title: impl Into<String>) -> Self {
         MenuCore {
@@ -241,6 +246,16 @@ pub trait Menu: Sized + 'static {
         ctx.say_queued(current);
     }
 
+    /// See [`State::touch_mode`].
+    fn touch_mode(&self) -> crate::touch::TouchMode {
+        crate::touch::TouchMode::Menu
+    }
+
+    /// See [`State::takes_text`]: a menu that captures whole keys says so.
+    fn takes_text(&self) -> bool {
+        false
+    }
+
     fn handle_input(&mut self, ctx: &mut Ctx<Self::Game>, event: &InputEvent) {
         menu_input(self, ctx, event)
     }
@@ -272,8 +287,19 @@ pub trait Menu: Sized + 'static {
     /// F1: the focused row's help, or the menu's own help when the row has
     /// none.
     fn help(&self, ctx: &Ctx<Self::Game>) -> String {
-        self.current_help(ctx)
-            .unwrap_or_else(|| self.menu().intro_help.clone())
+        let help = self
+            .current_help(ctx)
+            .unwrap_or_else(|| self.menu().intro_help.clone());
+        if ctx.uses_touch() {
+            crate::touch::touch_wording(&help)
+        } else {
+            help
+        }
+    }
+
+    /// See [`State::app_resumed`]: the title and the focused row again.
+    fn app_resumed(&mut self, ctx: &mut Ctx<Self::Game>) {
+        self.announce(ctx);
     }
 
     /// What Escape does. Closing the screen is the default, so a menu at
@@ -461,6 +487,11 @@ pub fn menu_enter<S: Menu>(state: &mut S, ctx: &mut Ctx<S::Game>) {
 /// screen with extra keys overrides `handle_input` and calls this for
 /// everything it does not claim.
 pub fn menu_input<S: Menu>(state: &mut S, ctx: &mut Ctx<S::Game>, event: &InputEvent) {
+    // A tap reads the focused row again.
+    if event.as_gesture() == Some(crate::touch::Gesture::TAP) && !event.is_repeat() {
+        state.speak_current(ctx);
+        return;
+    }
     let Some(key) = event.pressed() else {
         return;
     };
@@ -469,6 +500,17 @@ pub fn menu_input<S: Menu>(state: &mut S, ctx: &mut Ctx<S::Game>, event: &InputE
         Key::Down => state.move_by(ctx, 1),
         Key::Up => state.move_by(ctx, -1),
         Key::Home => state.jump(ctx, 0),
+        // Ten rows at a time, stopping at the ends.
+        Key::PageUp | Key::PageDown => {
+            let last = state.menu().items.len().saturating_sub(1);
+            let here = state.menu().index;
+            let to = if key == Key::PageUp {
+                here.saturating_sub(10)
+            } else {
+                (here + 10).min(last)
+            };
+            state.jump(ctx, to);
+        }
         Key::End => {
             let last = state.menu().items.len().saturating_sub(1);
             state.jump(ctx, last);
@@ -520,6 +562,15 @@ impl<M: Menu> State<M::Game> for M {
     }
     fn resume_with(&mut self, ctx: &mut Ctx<M::Game>, result: &str) {
         Menu::resume_with(self, ctx, result)
+    }
+    fn touch_mode(&self) -> crate::touch::TouchMode {
+        Menu::touch_mode(self)
+    }
+    fn takes_text(&self) -> bool {
+        Menu::takes_text(self)
+    }
+    fn app_resumed(&mut self, ctx: &mut Ctx<M::Game>) {
+        Menu::app_resumed(self, ctx)
     }
     fn handle_input(&mut self, ctx: &mut Ctx<M::Game>, event: &InputEvent) {
         Menu::handle_input(self, ctx, event)

@@ -1,5 +1,5 @@
 //! Test doubles for the controller seam: a pad whose presence the test
-//! controls, and a subsystem that hands out pads and counts how often it
+//! controls and whose motor calls it can read, and a subsystem that hands out pads and counts how often it
 //! was brought up, torn down and asked to open one.
 
 use std::cell::{Cell, RefCell};
@@ -7,11 +7,24 @@ use std::rc::Rc;
 
 use super::{PadDevice, PadSubsystem, PadSubsystemFactory};
 
+/// One call the manager made to a pad's motors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MotorCall {
+    Run {
+        low: u16,
+        high: u16,
+        duration_ms: u32,
+    },
+    Stop,
+}
+
 /// A pad with a fixed instance id.
 pub struct FakePad {
     pub instance_id: u32,
     /// Set false to unplug it without a removal event.
     pub attached: Rc<Cell<bool>>,
+    /// Every call to the motors, in order; keep a clone to read it back.
+    pub motors: Rc<RefCell<Vec<MotorCall>>>,
 }
 
 impl FakePad {
@@ -19,6 +32,7 @@ impl FakePad {
         FakePad {
             instance_id,
             attached: Rc::new(Cell::new(true)),
+            motors: Rc::new(RefCell::new(Vec::new())),
         }
     }
 }
@@ -30,6 +44,18 @@ impl PadDevice for FakePad {
 
     fn attached(&self) -> bool {
         self.attached.get()
+    }
+
+    fn rumble(&mut self, low: u16, high: u16, duration_ms: u32) {
+        self.motors.borrow_mut().push(MotorCall::Run {
+            low,
+            high,
+            duration_ms,
+        });
+    }
+
+    fn stop_rumble(&mut self) {
+        self.motors.borrow_mut().push(MotorCall::Stop);
     }
 }
 

@@ -1,4 +1,4 @@
-use hearken::{Headless, InputEvent, Key, Mods};
+use hearken::{Gesture, Headless, InputEvent, Key, Mods};
 use hello_hearken::{HelloGame, Title};
 
 fn start() -> Headless<HelloGame> {
@@ -26,7 +26,7 @@ fn settings_open_and_the_title_comes_back_where_it_was() {
     h.press(Key::Return);
     assert_eq!(
         h.spoken(),
-        ["Settings.", "Speech rate: 50 percent. 1 of 17."]
+        ["Settings.", "Speech rate: 50 percent. 1 of 19."]
     );
     h.clear();
     h.press(Key::Escape);
@@ -41,7 +41,7 @@ fn practice_counts_and_pauses_and_returns_to_the_title() {
     assert_eq!(h.app.top_name(), "practice");
     assert_eq!(
         h.spoken(),
-        ["The practice room. A beacon circles you. Space counts, hold the Up arrow to rev the engine, Escape pauses."]
+        ["The practice room. A beacon circles you. Press Space to count, hold the Up arrow to rev the engine. Escape pauses."]
     );
     h.clear();
     h.press(Key::Space);
@@ -105,7 +105,7 @@ fn count_can_move_to_another_key() {
     h.press(Key::Return); // Play
     assert_eq!(
         h.spoken(),
-        ["The practice room. A beacon circles you. C counts, hold the Up arrow to rev the engine, Escape pauses."]
+        ["The practice room. A beacon circles you. Press C to count, hold the Up arrow to rev the engine. Escape pauses."]
     );
     h.clear();
     h.press(Key::C);
@@ -178,4 +178,33 @@ fn leaving_the_practice_room_stops_its_engine() {
     h.press(Key::Up); // Return to the title
     h.press(Key::Return);
     assert!(h.app.ctx.audio.live().iter().all(|s| s.params.is_none()));
+}
+
+#[test]
+fn the_touch_screen_plays_the_whole_game_with_gestures() {
+    let mut h = start();
+    h.clear();
+    // Menus take the menu gestures with nothing declared for them.
+    h.gesture(Gesture::FLICK_RIGHT);
+    assert_eq!(h.spoken(), ["Settings. 2 of 4."]);
+    h.gesture(Gesture::FLICK_LEFT);
+    h.clear();
+    h.gesture(Gesture::DOUBLE_TAP);
+    assert_eq!(
+        h.spoken(),
+        ["The practice room. A beacon circles you. Double tap to count, swipe up and hold to rev the engine. Flick down with two fingers to pause."]
+    );
+    h.clear();
+    // In the room a double tap is the game's own.
+    h.gesture(Gesture::DOUBLE_TAP);
+    h.gesture(Gesture::DOUBLE_TAP);
+    assert_eq!(h.spoken(), ["1", "2"]);
+    h.gesture(Gesture::HOLD_UP);
+    assert!(h.app.ctx.action_held(hello_hearken::HelloAction::Throttle));
+    h.lift(Gesture::HOLD_UP);
+    assert!(!h.app.ctx.action_held(hello_hearken::HelloAction::Throttle));
+    h.gesture(Gesture::TWO_FINGER_FLICK_DOWN);
+    assert_eq!(h.app.top_name(), "pause");
+    h.gesture(Gesture::TWO_FINGER_FLICK_DOWN);
+    assert_eq!(h.app.top_name(), "practice");
 }

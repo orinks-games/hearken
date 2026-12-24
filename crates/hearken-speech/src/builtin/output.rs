@@ -9,7 +9,9 @@
 //! given 4, 8, then 16 s before the next one. The new stream is kept
 //! whatever its sample rate: the voice switches to that rate and drops what
 //! was queued at the old one. While no device opens, the voice reports
-//! itself unusable and tries again every second.
+//! itself unusable and tries again every second. When the game says the
+//! system gave the sound back ([`wake_output`]), a stream still silent at
+//! the next check is reopened then, not after the backoff.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -25,10 +27,21 @@ const CHECK: Duration = Duration::from_millis(250);
 /// The wait before each try at opening a device again.
 const RETRY: Duration = Duration::from_secs(1);
 
+/// Times the game said the system gave the sound back.
+static WAKES: AtomicU64 = AtomicU64::new(0);
+
+/// The system gave the sound back (an interruption ended, the app came
+/// forward): a voice stream that is not playing by the next check is
+/// reopened. Safe from any thread.
+pub fn wake_output() {
+    WAKES.fetch_add(1, Ordering::Relaxed);
+}
+
 /// A stream that is playing, with what its callbacks report.
 struct Output {
     /// Held only: dropping it closes the stream.
     _stream: cpal::Stream,
+    device_id: Option<String>,
     rate: u32,
     /// Set by an error that says the device is gone.
     lost: Arc<AtomicBool>,
@@ -66,9 +79,21 @@ pub(super) fn open(shared: Arc<Shared>) -> bool {
 
 fn run(shared: &Arc<Shared>, mut out: Output) {
     let mut stall = Stall::default();
+    let mut wakes = WAKES.load(Ordering::Relaxed);
     while !shared.quit.load(Ordering::Acquire) {
         std::thread::park_timeout(CHECK);
+        if crate::output_suspended() {
+            continue;
+        }
         let lost = out.lost.load(Ordering::Acquire);
+        // On macOS, polling the default device can crackle the running stream
+        // (tesselode/kira#38), so leave default-device tracking off there.
+        let default_changed = !cfg!(target_os = "macos")
+            && out
+                .device_id
+                .as_deref()
+                .zip(default_device_key())
+                .is_some_and(|(current, default)| current != default);
         // The callbacks first, then the errors: a suspect error is judged by
         // the next check, not cleared by callbacks that ran before it.
         let verdict = stall.next(Event::Check {
@@ -77,11 +102,16 @@ fn run(shared: &Arc<Shared>, mut out: Output) {
         if out.suspect.swap(false, Ordering::AcqRel) {
             stall.next(Event::Suspect);
         }
+        let woken = WAKES.load(Ordering::Relaxed);
+        if woken != wakes {
+            wakes = woken;
+            stall.next(Event::Woken);
+        }
         match verdict {
-            Verdict::Keep if !lost => continue,
+            Verdict::Keep if !lost && !default_changed => continue,
             Verdict::Resumed => {
                 log::info!("Built-in voice: sound is playing again");
-                if !lost {
+                if !lost && !default_changed {
                     continue;
                 }
             }
@@ -89,6 +119,9 @@ fn run(shared: &Arc<Shared>, mut out: Output) {
                 log::warn!("Built-in voice: the sound device stopped taking sound; reopening it");
             }
             Verdict::Keep | Verdict::Reopen => {}
+        }
+        if default_changed && !lost {
+            log::info!("Built-in voice: the default sound device changed");
         }
         drop(out);
         shared.output_ok.store(false, Ordering::Release);
@@ -110,6 +143,9 @@ fn reopen(shared: &Arc<Shared>, announce: bool) -> Option<Output> {
             return None;
         }
         std::thread::sleep(RETRY);
+        if crate::output_suspended() {
+            continue;
+        }
         match build(shared) {
             Ok(out) => {
                 if failed {
@@ -139,10 +175,87 @@ fn keep(shared: &Shared, out: &Output, announce: bool) {
     }
 }
 
+/// Returns the system's default output device.
+///
+/// On Windows, cpal 0.18's `default_output_device()` returns a virtual
+/// default-device handle that activates through `ActivateAudioInterfaceAsync`
+/// on the Windows thread pool and registers an `IMMNotificationClient`
+/// callback that initializes pool threads as STA (`RustAudio/cpal#1402`). When
+/// any other thread in the process uses MTA (such as Media Foundation or
+/// XAudio2), later default-device activations fail with `RPC_E_CHANGED_MODE`.
+/// Resolving the default endpoint to its concrete `IMMDevice` from
+/// `output_devices()` activates directly on the calling thread and avoids both
+/// the notification callback and `ActivateAudioInterfaceAsync`; `run` polls
+/// `default_device_key()` to follow default-device changes.
+fn default_output_device() -> Option<cpal::Device> {
+    #[cfg(target_os = "macos")]
+    crate::detach_coreaudio_run_loop();
+    let host = cpal::default_host();
+    let default = host.default_output_device()?;
+    #[cfg(target_os = "windows")]
+    if let Ok(devices) = host.output_devices() {
+        // Prefer matching by description name first because cpal 0.18.2's
+        // WASAPI `Device::id()` leaks the `PWSTR` returned by `IMMDevice::GetId`.
+        // Fall back to `id()` only when multiple output devices share a name.
+        if let Ok(default_desc) = default.description() {
+            let default_name = default_desc.name();
+            let mut matches: Vec<cpal::Device> = devices
+                .filter(|d| {
+                    d.description()
+                        .is_ok_and(|desc| desc.name() == default_name)
+                })
+                .collect();
+            if matches.len() == 1 {
+                return matches.pop();
+            }
+            if matches.len() > 1 {
+                if let Ok(default_id) = default.id() {
+                    if let Some(specific) = matches
+                        .into_iter()
+                        .find(|d| d.id().ok().as_ref() == Some(&default_id))
+                    {
+                        return Some(specific);
+                    }
+                }
+            }
+        } else if let Ok(default_id) = default.id() {
+            if let Some(specific) = devices
+                .into_iter()
+                .find(|d| d.id().ok().as_ref() == Some(&default_id))
+            {
+                return Some(specific);
+            }
+        }
+    }
+    Some(default)
+}
+
+/// Identifies a device for default-change polling.
+///
+/// On Windows, uses `description().name()` instead of `id()` because cpal
+/// 0.18.2's WASAPI `Device::id()` never frees the `PWSTR` from
+/// `IMMDevice::GetId`, which would leak on every poll tick.
+fn device_key(device: &cpal::Device) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        device.description().ok().map(|d| d.name().to_string())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        device.id().ok().map(|id| id.to_string())
+    }
+}
+
+fn default_device_key() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    crate::detach_coreaudio_run_loop();
+    let device = cpal::default_host().default_output_device()?;
+    device_key(&device)
+}
+
 fn build(shared: &Arc<Shared>) -> Result<Output, String> {
-    let device = cpal::default_host()
-        .default_output_device()
-        .ok_or_else(|| "no sound device".to_string())?;
+    let device = default_output_device().ok_or_else(|| "no sound device".to_string())?;
+    let device_id = device_key(&device);
     let config = device
         .default_output_config()
         .map_err(|err| format!("no output format: {err}"))?
@@ -167,6 +280,9 @@ fn build(shared: &Arc<Shared>) -> Result<Output, String> {
             for frame in data.chunks_mut(channels) {
                 let s = queue.as_mut().and_then(|q| q.pop_front()).unwrap_or(0.0) * volume;
                 frame.fill(s);
+            }
+            if crate::output_suspended() {
+                data.fill(0.0);
             }
         },
         move |err| match err.kind() {
@@ -195,6 +311,7 @@ fn build(shared: &Arc<Shared>) -> Result<Output, String> {
         .map_err(|err| err.to_string())?;
     Ok(Output {
         _stream: stream,
+        device_id,
         rate,
         lost,
         suspect,
@@ -235,6 +352,8 @@ enum Event {
     /// The stream reported an error other than a lost device, an underrun
     /// or a reroute.
     Suspect,
+    /// The system gave the sound back: the next quiet check reopens.
+    Woken,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,6 +375,12 @@ impl Stall {
                 Verdict::Keep
             }
             Event::Suspect => {
+                self.suspect = true;
+                Verdict::Keep
+            }
+            Event::Woken => {
+                self.quiet_checks = 0;
+                self.stalls = 0;
                 self.suspect = true;
                 Verdict::Keep
             }
@@ -332,6 +457,9 @@ mod tests {
             ("a suspect stream after a reopen waits 16", s(0, 0, true, 1), check(0), Keep, s(0, 1, true, 1)),
             ("and reopens on the 16th", s(0, 15, true, 1), check(0), Reopen, s(0, 0, true, 2)),
             ("a new stream starts its count over", s(800, 5, true, 2), Event::Opened, Keep, s(0, 0, false, 2)),
+            ("the sound given back clears the backoff", s(9, 40, false, 3), Event::Woken, Keep, s(9, 0, true, 0)),
+            ("and a stream still silent reopens on the next check", s(9, 0, true, 0), check(9), Reopen, s(9, 0, true, 1)),
+            ("one the system restarted keeps playing", s(9, 0, true, 0), check(14), Keep, s(14, 0, false, 0)),
         ];
         for (name, start, event, verdict, end) in table {
             let mut stall = *start;

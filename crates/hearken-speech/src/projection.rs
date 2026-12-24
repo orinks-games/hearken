@@ -99,6 +99,16 @@ impl SpeechProjection {
         self.voice_speaking && now - self.reported_at <= self.config.voice_report_fresh_s
     }
 
+    /// Whether the voice has reported on itself within
+    /// `voice_report_fresh_s` of `now`, as
+    /// [`crate::EventSpeechPacer::voice_reporting`] does for the event
+    /// voice. A voice that cannot report (JAWS, NVDA before 2026.3) never
+    /// does, so this tells a caller whether [`Self::busy`] follows the
+    /// voice or only the estimate.
+    pub fn voice_reporting(&self, now: f64) -> bool {
+        now - self.reported_at <= self.config.voice_report_fresh_s
+    }
+
     /// Whether a report from the voice would help at `now`: the projection
     /// runs, or ran out within `voice_linger_s`. Outside that window asking
     /// costs a screen-reader call for nothing. See
@@ -141,6 +151,21 @@ mod tests {
 
     fn grace() -> f64 {
         PacerConfig::DEFAULT.voice_start_grace_s
+    }
+
+    #[test]
+    fn a_fresh_report_says_the_voice_is_reporting() {
+        let mut p = SpeechProjection::default();
+        assert!(!p.voice_reporting(10.0), "no report yet");
+        p.restart(10.0, LINE);
+        assert!(!p.voice_reporting(10.1), "said, but not reported on");
+        p.observe_voice(10.2, true, 0.0);
+        assert!(p.voice_reporting(10.3));
+        let fresh = p.config().voice_report_fresh_s;
+        assert!(
+            !p.voice_reporting(10.2 + fresh + 0.1),
+            "the report went stale"
+        );
     }
 
     #[test]

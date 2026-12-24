@@ -29,6 +29,7 @@ fn settings(token: &str) -> OnlineSettings {
         token: Some(Secret(token.into())),
         name: Some("Ada".into()),
         guest: false,
+        ..Default::default()
     }
 }
 
@@ -368,6 +369,26 @@ fn offline_waits_and_tries_again() {
 }
 
 #[test]
+fn any_answer_from_the_server_ends_the_wait() {
+    let (server, key) = setup();
+    let mut one = computer(&server, &key, Some(ONE));
+    server.set_offline(true);
+    one.play(40, "");
+    assert_eq!(one.settle(), "offline");
+    server.set_offline(false);
+    // Something else the game sends gets an answer, well before the retry.
+    let ticket = one.online.save_head("other").unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while one.online.result(ticket).is_none() && Instant::now() < until {
+        one.online.update();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    one.later(1.0);
+    assert_eq!(one.settle(), "up-to-date");
+    assert_eq!(server.kept("ada", "records").len(), 1);
+}
+
+#[test]
 fn a_copy_from_a_newer_version_is_left_alone() {
     let (server, key) = setup();
     let mut one = computer(&server, &key, Some(ONE));
@@ -452,4 +473,90 @@ fn base64_round_trips() {
     assert_eq!(unbase64("aGVh=mtl"), None);
     assert_eq!(unbase64("abc"), None);
     assert_eq!(unbase64("ab!c"), None);
+}
+
+#[test]
+fn a_copy_this_build_cannot_open_is_never_asked_about() {
+    // A developer build (no key) with progress of its own meets the
+    // account's copy a release sealed.
+    let (server, key) = setup();
+    let mut one = computer(&server, &key, Some(ONE));
+    one.play(40, "");
+    one.settle();
+    let mut two = computer(&server, &key, Some(TWO));
+    two.vault = Vault::with_key(two._dir.path(), None);
+    two.play(70, "");
+    for start in 0..3 {
+        two.sync = FileSync::new(SyncConfig::new("records", "records.json", 1));
+        assert_eq!(two.settle(), "blocked-unreadable", "start {start}");
+        assert!(two.events.is_empty(), "start {start}: {:?}", two.events);
+    }
+    assert_eq!(two.save["best"], json!(70));
+    assert_eq!(server.kept("ada", "records").len(), 1);
+}
+
+#[test]
+fn combine_is_remembered_even_when_the_merge_never_finishes() {
+    let (server, key) = setup();
+    let mut one = computer(&server, &key, Some(ONE));
+    one.play(40, "diary-1");
+    one.settle();
+    let mut two = computer(&server, &key, Some(TWO));
+    two.play(70, "");
+    assert_eq!(two.settle(), "needs-choice");
+    two.sync.choose(&mut two.vault, Choice::Combine);
+    // The game closes before the merge.
+    assert_eq!(*two.sync.state(), SyncState::Merging);
+
+    for start in 0..3 {
+        two.sync = FileSync::new(SyncConfig::new("records", "records.json", 1));
+        two.events.clear();
+        assert_eq!(two.settle(), "up-to-date", "start {start}");
+        assert!(
+            !two.events.contains(&SyncEvent::NeedsChoice),
+            "start {start}: {:?}",
+            two.events
+        );
+    }
+    assert_eq!(two.save, json!({"best": 70, "unlocks": ["diary-1"]}));
+}
+
+#[test]
+fn combine_is_remembered_when_the_upload_fails() {
+    let (server, key) = setup();
+    let mut one = computer(&server, &key, Some(ONE));
+    one.play(40, "");
+    one.settle();
+    let mut two = computer(&server, &key, Some(TWO));
+    two.play(70, "");
+    assert_eq!(two.settle(), "needs-choice");
+    server.set_offline(true);
+    two.sync.choose(&mut two.vault, Choice::Combine);
+    assert_eq!(two.settle(), "offline");
+
+    server.set_offline(false);
+    two.sync = FileSync::new(SyncConfig::new("records", "records.json", 1));
+    two.events.clear();
+    assert_eq!(two.settle(), "up-to-date");
+    assert!(
+        !two.events.contains(&SyncEvent::NeedsChoice),
+        "{:?}",
+        two.events
+    );
+    assert_eq!(two.save["best"], json!(70));
+}
+
+#[test]
+fn closing_without_an_answer_asks_again() {
+    let (server, key) = setup();
+    let mut one = computer(&server, &key, Some(ONE));
+    one.play(40, "");
+    one.settle();
+    let mut two = computer(&server, &key, Some(TWO));
+    two.play(70, "");
+    assert_eq!(two.settle(), "needs-choice");
+    two.sync = FileSync::new(SyncConfig::new("records", "records.json", 1));
+    two.events.clear();
+    assert_eq!(two.settle(), "needs-choice");
+    assert_eq!(two.events, [SyncEvent::NeedsChoice]);
 }

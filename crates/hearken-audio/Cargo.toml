@@ -30,3 +30,7 @@ symphonia-adapter-libopus = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[[example]]
+name = "device_watch"
+required-features = ["kira"]

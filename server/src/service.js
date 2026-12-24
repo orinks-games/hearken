@@ -19,6 +19,8 @@
 import { BUILD_OFFSET, buildOf, MAX_RUN_BYTES, RulesError, sha256Hex } from "./rules.js";
 import { Refusal, refuse } from "./refusal.js";
 import { roomRoutes } from "./rooms.js";
+import { zoneRoutes } from "./zones.js";
+import { memoryPresence } from "./lobby.js";
 import { saveRoutes } from "./saves.js";
 
 export const KIND_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -113,12 +115,30 @@ function isSeed(seed) {
  *   id, `player` the account. Move the guest's scores here.
  * @param {object} [options.rooms]  Where rooms and their events live (see
  *   `memoryRooms`). Without it the rooms routes answer 404.
+ * @param {object} [options.world] A shared map built with `createWorld`.
+ *   Leave it out to keep the existing routes and storage unchanged.
  * @param {object} [options.saves]  Synced files: `{ store, files, guests?,
  *   onSave? }` (see `saveRoutes` in saves.js). Without it the saves routes
  *   answer 404.
- * @param {({ text, player, room }) => Promise<boolean | string | undefined>} [options.screen]
+ * @param {({ text, tag, quick, player, room }) => Promise<boolean | string | { code, message } | undefined>} [options.screen]
  *   Looks at each chat line before it is stored: `false` or a string (a
- *   line for the player) refuses it.
+ *   line for the player) refuses it as `screened`; `{ code, message }`
+ *   refuses it with the game's own code (`muted`, say). A ready line comes
+ *   with `quick` set to its id, so a word list can pass it while a chat
+ *   ban still holds.
+ * @param {({ reporter, about, room, lines, context, marked, note }) => Promise<void>} [options.report]
+ *   Takes a player's report of another: who, where (null for a name met
+ *   outside a room), the reported player's last lines there, the lines
+ *   from anyone around the marked one, and that line. Without it reports
+ *   are only logged.
+ * @param {(player) => Promise<{ chat?: string, until?: number, message?: string } | null>} [options.standing]
+ *   The player's chat standing, carried on each pulse as `standing`: for
+ *   a host that keeps warnings and chat bans. A `message` is for the
+ *   player to hear once; the host clears it when it has been carried.
+ * @param {string} [options.handleKey]  A secret mixed into every player's
+ *   handle, so a handle cannot be worked out from an account id seen
+ *   elsewhere. Set it once and keep it: changing it changes every handle,
+ *   and mutes and blocks are kept by handle.
  * @param {object} [options.limits]
  */
 export function createService(options) {
@@ -141,6 +161,9 @@ export function createService(options) {
     rooms: roomStore = null,
     saves = null,
     screen,
+    report,
+    standing,
+    handleKey = "",
     now = () => Date.now(),
   } = options;
   const limits = {
@@ -155,14 +178,17 @@ export function createService(options) {
     ...options.limits,
   };
   for (const kind of Object.keys(handlers)) {
+    if (options.world && kind === "zones") throw new Error('The world uses the "zones" route');
     if (!KIND_PATTERN.test(kind)) throw new Error(`"${kind}" cannot name a kind of run`);
     const handler = handlers[kind];
     if (handler.seats) {
+      if (kind === "rooms") throw new Error(`"rooms" cannot name a kind: it is the rooms route`);
+      // A channel: seats and chat, nothing to play.
+      if (handler.rules === undefined) continue;
       // A kind played in rooms: the server starts it and takes the outcome.
       if (typeof handler.rules !== "string" || typeof handler.start !== "function" || typeof handler.accept !== "function") {
         throw new Error(`the room handler for "${kind}" needs rules, start() and accept()`);
       }
-      if (kind === "rooms") throw new Error(`"rooms" cannot name a kind: it is the rooms route`);
       continue;
     }
     if (kind === "saves") throw new Error(`"saves" cannot name a kind: it is the saves route`);
@@ -171,8 +197,13 @@ export function createService(options) {
     }
   }
   const base = basePath.replace(/\/+$/, "");
+  const presence = options.presence ?? (roomStore ? memoryPresence() : null);
+  const zones = options.world
+    ? zoneRoutes({ world: options.world, rooms: roomStore, accounts, limiter,
+        presence, handleKey, bearer, readJson, now, json, error, limits: options.limits })
+    : null;
   const rooms = roomStore
-    ? roomRoutes({ rooms: roomStore, accounts, limiter, rules, handlers, log, bearer, readJson, now, screen, limits: options.limits })
+    ? roomRoutes({ rooms: roomStore, accounts, limiter, rules, handlers, log, bearer, readJson, now, screen, report, standing, handleKey, limits: options.limits, presence, lobbyLimits: options.lobbyLimits })
     : null;
   const savesRoute = saves
     ? saveRoutes({ saves, accounts, limiter, bearer, readBody, json, error, log, now, limits: options.limits })
@@ -362,6 +393,7 @@ export function createService(options) {
     const parts = path.split("/").filter(Boolean);
     const method = request.method.toUpperCase();
     if (rooms && parts[0] === "rooms") return rooms(request, method, parts, url);
+    if (zones && parts[0] === "zones") return zones(request, method, parts);
     if (parts[0] === "saves") return savesRoute ? savesRoute(request, method, parts) : error(404, "not-found");
     if (method === "POST" && parts.length === 1 && parts[0] === "runs") return submit(request, url);
     if (method === "POST" && parts.length === 1 && parts[0] === "start") return begin(request, url);

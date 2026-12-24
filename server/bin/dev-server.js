@@ -11,7 +11,7 @@
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
-import { createService, memoryAccounts, memoryLimiter, memoryRooms, memoryRuns, memorySaves } from "../src/index.js";
+import { createService, createLiveWorld, memoryAccounts, memoryLimiter, memoryPresence, memoryRooms, memoryRuns, memorySaves } from "../src/index.js";
 import { rulesFromDir, serve, workerReplay } from "../src/node.js";
 
 const { values } = parseArgs({
@@ -20,6 +20,7 @@ const { values } = parseArgs({
     handlers: { type: "string" },
     port: { type: "string", default: "8787" },
     "auto-approve": { type: "string" },
+    harbor: { type: "boolean" },
   },
 });
 
@@ -33,11 +34,13 @@ const handlersUrl = values.handlers
 const handlerModule = await import(handlersUrl);
 const handlers = handlerModule.createHandlers ? handlerModule.createHandlers() : handlerModule.default;
 const accounts = memoryAccounts({ verifyUrl: `${origin}/activate`, autoApprove: values["auto-approve"] ?? null });
+const rooms = memoryRooms();
+const presence = memoryPresence();
 const service = createService({
   rules,
   accounts,
   runs: memoryRuns(),
-  rooms: memoryRooms(),
+  rooms, presence,
   limiter: memoryLimiter(),
   handlers,
   // A handlers module may also export `saves` ({ files, guests?, onSave? })
@@ -52,7 +55,7 @@ ${message ? `<p role="status">${message}</p>` : ""}
 <form method="post" action="/activate"><p><label>Code from the game <input name="code" autocomplete="off" required></label></p>
 <p><label>Your name <input name="name" required maxlength="32"></label></p><p><button>Connect</button></p></form></main></body></html>`;
 
-await serve(async (request) => {
+const server = await serve(async (request) => {
   const url = new URL(request.url);
   if (url.pathname === "/activate") {
     if (request.method === "POST") {
@@ -65,6 +68,17 @@ await serve(async (request) => {
   }
   return service.fetch(request);
 }, { port });
+
+if (values.harbor) {
+  const { attachLive, accountLogin } = await import("../src/live-node.js");
+  const { harbor } = await import("../examples/harbor.js");
+  // The demo account IDs are in memory too. Never persist a position for
+  // an ID allocated afresh on the next development server start.
+  const world = createLiveWorld({ game: harbor, ...rooms.livePolicy(presence) });
+  attachLive(server, { path: "/live/harbor", world,
+    authenticate: accountLogin({ accounts, rooms, team: () => "harbor" }) });
+  console.log("Harbor available at /live/harbor for connected accounts.");
+}
 
 console.log(`Hearken dev server on ${origin}`);
 console.log(`Published builds: ${builds.length ? builds.join(", ") : "none (put .wasm files in the rules folder)"}`);

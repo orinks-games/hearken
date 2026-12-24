@@ -68,12 +68,93 @@ pub mod capture;
 pub mod fakes;
 pub mod live;
 pub mod pacer;
+pub mod pan;
 pub mod projection;
 pub mod spoken;
 pub mod threaded;
 pub mod verbosity;
 #[cfg(target_os = "macos")]
 pub mod voiceover;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static OUTPUT_SUSPENDED: AtomicBool = AtomicBool::new(false);
+
+/// Suppress audible speech while the system owns audio. The caller can stop
+/// an existing utterance with [`SpeechSink::stop`].
+pub fn set_output_suspended(suspended: bool) {
+    OUTPUT_SUSPENDED.store(suspended, Ordering::Release);
+}
+
+fn output_suspended() -> bool {
+    OUTPUT_SUSPENDED.load(Ordering::Acquire)
+}
+
+/// Tell macOS CoreAudio HAL to manage its own notification thread instead of
+/// binding to the first calling thread's `CFRunLoop`.
+///
+/// The built-in voice and panned-speech outputs open CoreAudio from background
+/// threads that never pump a `CFRunLoop`. Without
+/// `kAudioHardwarePropertyRunLoop = NULL`, CoreAudio HAL stops delivering
+/// device-change notifications and leaves cached default device IDs stale
+/// across sleep or disconnects (returning `kAudioHardwareBadObjectError`,
+/// `OSStatus 560947818`, on every reopen).
+#[cfg(target_os = "macos")]
+pub(crate) fn detach_coreaudio_run_loop() {
+    use std::ffi::c_void;
+    use std::sync::Once;
+
+    #[repr(C)]
+    struct AudioObjectPropertyAddress {
+        selector: u32,
+        scope: u32,
+        element: u32,
+    }
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    extern "C" {
+        fn AudioObjectSetPropertyData(
+            object_id: u32,
+            address: *const AudioObjectPropertyAddress,
+            qualifier_data_size: u32,
+            qualifier_data: *const c_void,
+            data_size: u32,
+            data: *const c_void,
+        ) -> i32;
+    }
+
+    const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+    const K_AUDIO_HARDWARE_PROPERTY_RUN_LOOP: u32 = 0x726e_6c70; // 'rnlp'
+    const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = 0x676c_6f62; // 'glob'
+    const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+
+    static DETACHED: Once = Once::new();
+    DETACHED.call_once(|| {
+        let address = AudioObjectPropertyAddress {
+            selector: K_AUDIO_HARDWARE_PROPERTY_RUN_LOOP,
+            scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let null_run_loop: *const c_void = std::ptr::null();
+        // SAFETY: `address` points to a valid `AudioObjectPropertyAddress` and
+        // `null_run_loop` is a `CFRunLoopRef` (pointer-sized, NULL) matching
+        // `data_size`. Passing NULL instructs CoreAudio HAL to use its own
+        // internal notification thread.
+        let status = unsafe {
+            AudioObjectSetPropertyData(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &address,
+                0,
+                std::ptr::null(),
+                std::mem::size_of::<*const c_void>() as u32,
+                (&null_run_loop as *const *const c_void).cast(),
+            )
+        };
+        if status != 0 {
+            log::debug!("speech: could not detach CoreAudio HAL run loop (OSStatus {status})");
+        }
+    });
+}
 
 pub use backend::{
     event_voice_choice, main_backend_options, narrator_running, pick_backend,
@@ -139,11 +220,12 @@ pub const UIA_LAST_RESORT_PRIORITY: i32 = -1;
 
 /// Settings keys whose preview speaks through the voice that setting adjusts,
 /// paired with the backend feature that voice must support.
-pub const PREVIEW_FEATURES: [(&str, PreviewFeature); 4] = [
+pub const PREVIEW_FEATURES: [(&str, PreviewFeature); 5] = [
     ("speech_rate", PreviewFeature::Rate),
     ("speech_pitch", PreviewFeature::Pitch),
     ("speech_volume", PreviewFeature::Volume),
     ("speech_voice", PreviewFeature::Voice),
+    ("event_speech_pan", PreviewFeature::EventPan),
 ];
 
 /// The backend capability a settings preview needs, one per adjustable
@@ -154,6 +236,7 @@ pub enum PreviewFeature {
     Pitch,
     Volume,
     Voice,
+    EventPan,
 }
 
 impl PreviewFeature {
@@ -173,6 +256,7 @@ impl PreviewFeature {
             PreviewFeature::Pitch => features.supports_set_pitch,
             PreviewFeature::Volume => features.supports_set_volume,
             PreviewFeature::Voice => features.supports_set_voice,
+            PreviewFeature::EventPan => features.supports_speak_to_memory,
         }
     }
 }
@@ -244,6 +328,17 @@ pub trait SpeechSink {
 
     /// Whether the dedicated event voice honors the in-game rate setting.
     fn event_supports_rate(&self) -> bool;
+
+    /// Whether the driving event voice supports stereo panning (`-1.0..=1.0`).
+    fn event_supports_pan(&self) -> bool {
+        false
+    }
+
+    /// Set stereo pan for the driving event voice (`-1.0` = hard left,
+    /// `0.0` = center, `+1.0` = hard right).
+    fn set_event_pan(&mut self, pan: f64) {
+        let _ = pan;
+    }
 
     /// Usable backends that can serve as a separate event voice (the
     /// controllable software voices other than the main one), in registry
@@ -408,6 +503,8 @@ pub struct SpeechSettings {
     pub pitch: f64,
     /// 0.0 to 1.0.
     pub volume: f64,
+    /// Stereo pan for the driving event voice, -1.0 (left) to 1.0 (right).
+    pub event_pan: f64,
     /// An installed voice's name; empty for the voice's default.
     pub voice: String,
     /// Send every line to the braille display and speak nothing.
@@ -429,6 +526,7 @@ impl Default for SpeechSettings {
             rate: 0.5,
             pitch: 0.5,
             volume: 1.0,
+            event_pan: 0.0,
             voice: String::new(),
             braille_only: false,
             verbosity: String::new(),
@@ -494,5 +592,6 @@ pub fn apply_speech_settings(sink: &mut dyn SpeechSink, settings: &mut SpeechSet
         Some(settings.volume),
         voice.as_deref(),
     );
+    sink.set_event_pan(settings.event_pan);
     sink.set_braille_only(settings.braille_only);
 }

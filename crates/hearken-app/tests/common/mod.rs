@@ -1,8 +1,8 @@
 #![allow(dead_code)]
 
 use hearken_app::{
-    Action, Bus, Category, Chord, ControllerButton, Ctx, Game, InputEvent, Key, Level, PadChord,
-    Rule, SoundConfig, State, Vec3, Verbosity,
+    Action, Bus, Category, Chord, ControllerButton, Ctx, Game, Gesture, InputEvent, Key, Level,
+    PadChord, Rule, SoundConfig, State, Vec3, Verbosity,
 };
 
 pub struct TestGame;
@@ -104,9 +104,9 @@ pub static TEST_LEVELS: [Level<TestCategory>; 3] = [
     },
 ];
 
-/// Jump: Space, pad A. Duck: C or keypad 0, pad X. Open the map: Shift M,
-/// keyboard only. Horn: right bumper plus Y, pad only. Tab is the game's
-/// own.
+/// Jump: Space, pad A, double tap. Duck: C or keypad 0, pad X, swipe down
+/// and hold. Open the map: Shift M, three-finger tap, no pad button. Horn:
+/// right bumper plus Y, flick up, no key. Tab is the game's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TestAction {
     Jump,
@@ -154,6 +154,14 @@ impl Action for TestAction {
             TestAction::Duck => const { &[PadChord::plain(ControllerButton::X)] },
             TestAction::Map => &[],
             TestAction::Horn => const { &[PadChord::modified(ControllerButton::Y)] },
+        }
+    }
+    fn default_gestures(self) -> &'static [Gesture] {
+        match self {
+            TestAction::Jump => &[Gesture::DOUBLE_TAP],
+            TestAction::Duck => &[Gesture::HOLD_DOWN],
+            TestAction::Map => &[Gesture::THREE_FINGER_TAP],
+            TestAction::Horn => &[Gesture::FLICK_UP],
         }
     }
     fn reserved_key(chord: &Chord) -> Option<&'static str> {

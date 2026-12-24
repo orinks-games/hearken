@@ -59,9 +59,9 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use crate::app::App;
-use crate::bindings::Chord;
+use crate::bindings::{Chord, PadChord};
 use crate::game::Game;
-use crate::input::{InputEvent, Key};
+use crate::input::{ControllerAxis, ControllerButton, InputEvent, Key};
 
 mod heard;
 mod record;
@@ -119,6 +119,19 @@ enum Ask {
     },
     Hold(Chord),
     Release(Chord),
+    /// A controller input: pressed and let go `times` times, or held, or
+    /// let go. A test pad is connected on first use.
+    Pad {
+        chord: PadChord,
+        how: PadHow,
+        settle: f64,
+    },
+    /// A touch gesture, or (`lift`) the fingers of a swipe and hold
+    /// coming up.
+    Gesture {
+        gesture: crate::touch::Gesture,
+        lift: bool,
+    },
     Wait(f64),
     WaitFor {
         text: String,
@@ -132,27 +145,80 @@ enum Ask {
     RecordStop,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PadHow {
+    Press(u32),
+    Hold,
+    Release,
+}
+
+/// The events that push a pad input down: a button's press, or a stick or
+/// trigger pushed all the way, with the right bumper first for the second
+/// layer.
+fn pad_down(chord: PadChord) -> Vec<InputEvent> {
+    let mut out = Vec::new();
+    if chord.modified {
+        out.push(InputEvent::button(ControllerButton::RightShoulder));
+    }
+    out.push(match pad_axis(chord.button) {
+        Some((axis, value)) => InputEvent::axis(axis, value),
+        None => InputEvent::button(chord.button),
+    });
+    out
+}
+
+/// The events that let it go again.
+fn pad_up(chord: PadChord) -> Vec<InputEvent> {
+    let mut out = vec![match pad_axis(chord.button) {
+        Some((axis, _)) => InputEvent::axis(axis, 0),
+        None => InputEvent::button_up(chord.button),
+    }];
+    if chord.modified {
+        out.push(InputEvent::button_up(ControllerButton::RightShoulder));
+    }
+    out
+}
+
+/// The axis and full push of a stick direction or trigger.
+fn pad_axis(button: ControllerButton) -> Option<(ControllerAxis, i16)> {
+    use ControllerAxis as A;
+    use ControllerButton as B;
+    Some(match button {
+        B::LeftStickUp => (A::LeftY, i16::MIN),
+        B::LeftStickDown => (A::LeftY, i16::MAX),
+        B::LeftStickLeft => (A::LeftX, i16::MIN),
+        B::LeftStickRight => (A::LeftX, i16::MAX),
+        B::RightStickUp => (A::RightY, i16::MIN),
+        B::RightStickDown => (A::RightY, i16::MAX),
+        B::RightStickLeft => (A::RightX, i16::MIN),
+        B::RightStickRight => (A::RightX, i16::MAX),
+        B::LeftTrigger => (A::TriggerLeft, i16::MAX),
+        B::RightTrigger => (A::TriggerRight, i16::MAX),
+        _ => return None,
+    })
+}
+
+/// Connect a test pad as instance 0 unless one is already active.
+fn ensure_pad<G: Game>(app: &mut App<G>) {
+    let controller = &mut app.ctx.controller;
+    if !controller.active() {
+        controller.bind_device(
+            Box::new(crate::controller::fakes::FakePad::new(0)),
+            "agent pad",
+        );
+        controller.set_id_pending(false);
+    }
+}
+
 enum Msg {
     Call(Value, Ask),
     /// Stdin closed: the client is gone.
     Hangup,
 }
 
+/// The tools, in a file of their own because `hearken mcp` lists them too.
 fn tools() -> Value {
-    let key = json!({ "type": "string", "description": KEY_NAMES });
-    json!([
-        { "name": "listen", "description": "Everything said (and every sound started) since the last call, without touching the game.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "screen", "description": "Inspector, not ears: the top screen's name, its phase when it has one, the screen stack and its text lines. Record anything you needed here that was never spoken.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "press", "description": "Press and release a key (times: repeat count, default 1), then return what was heard. settle: seconds to keep listening after the key comes up (default 0.6; 0 replies at once, for timing-critical play).", "inputSchema": { "type": "object", "properties": { "key": key, "times": { "type": "integer", "minimum": 1, "maximum": MAX_REPEAT }, "settle": { "type": "number", "minimum": 0, "maximum": MAX_WAIT_SECONDS } }, "required": ["key"] } },
-        { "name": "hold", "description": "Hold a key down until release.", "inputSchema": { "type": "object", "properties": { "key": key }, "required": ["key"] } },
-        { "name": "release", "description": "Let a held key go.", "inputSchema": { "type": "object", "properties": { "key": key }, "required": ["key"] } },
-        { "name": "wait", "description": "Let the game run for some seconds, then return what was heard.", "inputSchema": { "type": "object", "properties": { "seconds": { "type": "number", "minimum": 0, "maximum": MAX_WAIT_SECONDS } }, "required": ["seconds"] } },
-        { "name": "wait_for", "description": "Run until a spoken line contains text (case-insensitive), or seconds pass.", "inputSchema": { "type": "object", "properties": { "text": { "type": "string" }, "seconds": { "type": "number", "minimum": 0, "maximum": MAX_WAIT_SECONDS } }, "required": ["text"] } },
-        { "name": "lockstep", "description": "Hold game time still between tool calls (on: true), so the game waits while you think and a cue can be answered in time however long the round trip. Time then passes only inside a call: the frames a press, hold or release takes and its settle, and wait and wait_for. Use press with settle 0 to answer a cue and freeze again at once. Sound already playing plays on. Off (false), the default, runs on the wall clock, which a person playing alongside needs.", "inputSchema": { "type": "object", "properties": { "on": { "type": "boolean" } }, "required": ["on"] } },
-        { "name": "record_start", "description": "Record the playtest: a WAV of what the player hears, and beside it a log, timed from the same start, of every spoken line, every sound (with where it played) and every key, the agent's and a person's. path: where (its extension is replaced); default a dated name in a recordings folder beside the game.", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } } } },
-        { "name": "record_stop", "description": "Stop recording and finish both files; replies with their paths.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "quit_game", "description": "Close the game and end this server.", "inputSchema": { "type": "object", "properties": {} } }
-    ])
+    serde_json::from_str(include_str!("agent_server/tools.json")).expect("tools.json is JSON")
 }
 
 fn parse_chord(args: &Value) -> Result<Chord, String> {
@@ -186,6 +252,37 @@ fn parse_call(params: &Value) -> Result<Ask, String> {
         },
         "hold" => Ask::Hold(parse_chord(args)?),
         "release" => Ask::Release(parse_chord(args)?),
+        "pad" => {
+            let name = args["button"].as_str().ok_or("button is required")?;
+            let mut chord = PadChord::parse(&name.trim().to_ascii_lowercase())
+                .ok_or_else(|| format!("unknown button: {name}"))?;
+            chord.modified = args["bumper"].as_bool().unwrap_or(false);
+            let times = args["times"]
+                .as_u64()
+                .unwrap_or(1)
+                .clamp(1, MAX_REPEAT as u64) as u32;
+            let how = match args["how"].as_str().unwrap_or("press") {
+                "press" => PadHow::Press(times),
+                "hold" => PadHow::Hold,
+                "release" => PadHow::Release,
+                other => return Err(format!("unknown how: {other}")),
+            };
+            Ask::Pad {
+                chord,
+                how,
+                settle: args["settle"]
+                    .as_f64()
+                    .unwrap_or(PRESS_SETTLE_SECONDS)
+                    .clamp(0.0, MAX_WAIT_SECONDS),
+            }
+        }
+        "gesture" => Ask::Gesture {
+            gesture: args["gesture"]
+                .as_str()
+                .and_then(crate::touch::Gesture::parse)
+                .ok_or("gesture is required: tap, double_tap, 2_tap, flick_right, 2_flick_down, hold_up, ...")?,
+            lift: args["lift"].as_bool().unwrap_or(false),
+        },
         "wait" => Ask::Wait(seconds(args, 1.0)),
         "wait_for" => Ask::WaitFor {
             text: args["text"]
@@ -412,6 +509,24 @@ impl AgentServer {
                     return true;
                 }
             }
+            if let Ask::Pad {
+                chord,
+                how: PadHow::Press(_),
+                ..
+            } = &job.ask
+            {
+                let chord = *chord;
+                if job.down {
+                    events.extend(pad_up(chord));
+                    job.down = false;
+                    return true;
+                } else if job.presses > 0 {
+                    events.extend(pad_down(chord));
+                    job.presses -= 1;
+                    job.down = true;
+                    return true;
+                }
+            }
             // A recording waiting on the sound device: it needs real time,
             // not game time, so lockstep stays held while it waits.
             if let Ask::RecordStart(path) = &job.ask {
@@ -522,11 +637,28 @@ impl AgentServer {
                 job.presses = times;
                 job.left = settle;
             }
+            Ask::Pad { chord, how, settle } => {
+                ensure_pad(app);
+                job.left = settle;
+                match how {
+                    PadHow::Press(times) => job.presses = times,
+                    PadHow::Hold => events.extend(pad_down(chord)),
+                    PadHow::Release => events.extend(pad_up(chord)),
+                }
+            }
             Ask::Hold(chord) => events.push(key_down(chord)),
             Ask::Release(chord) => events.push(InputEvent::KeyUp {
                 key: chord.key,
                 mods: chord.mods,
             }),
+            Ask::Gesture {
+                gesture,
+                lift: false,
+            } => events.push(InputEvent::gesture(gesture)),
+            Ask::Gesture {
+                gesture,
+                lift: true,
+            } => events.push(InputEvent::GestureEnd { gesture }),
             Ask::Wait(s) => job.left = s,
             Ask::WaitFor { seconds, ref text } => {
                 job.left = seconds;
@@ -665,6 +797,27 @@ mod tests {
     }
 
     #[test]
+    fn the_listed_tools_match_the_code() {
+        let tools = tools();
+        let press = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "press")
+            .unwrap();
+        let props = &press["inputSchema"]["properties"];
+        assert_eq!(props["key"]["description"], KEY_NAMES);
+        assert_eq!(props["times"]["maximum"], MAX_REPEAT);
+        assert_eq!(props["settle"]["maximum"].as_f64(), Some(MAX_WAIT_SECONDS));
+        for tool in tools.as_array().unwrap() {
+            let call = json!({ "name": tool["name"], "arguments": {} });
+            if let Err(e) = parse_call(&call) {
+                assert!(!e.starts_with("unknown tool"), "{e}");
+            }
+        }
+    }
+
+    #[test]
     fn a_letter_press_types_its_letter() {
         let down = key_down(Chord::parse("shift+a").unwrap());
         assert!(matches!(
@@ -676,6 +829,53 @@ mod tests {
         ));
         let ctrl = key_down(Chord::parse("ctrl+a").unwrap());
         assert!(matches!(ctrl, InputEvent::KeyDown { text: None, .. }));
+    }
+
+    #[test]
+    fn gestures_parse() {
+        let flick = json!({ "name": "gesture", "arguments": { "gesture": "2_flick_down" } });
+        assert!(matches!(
+            parse_call(&flick),
+            Ok(Ask::Gesture {
+                gesture: crate::touch::Gesture::TWO_FINGER_FLICK_DOWN,
+                lift: false
+            })
+        ));
+        let lift =
+            json!({ "name": "gesture", "arguments": { "gesture": "hold_up", "lift": true } });
+        assert!(matches!(
+            parse_call(&lift),
+            Ok(Ask::Gesture { lift: true, .. })
+        ));
+        assert!(
+            parse_call(&json!({ "name": "gesture", "arguments": { "gesture": "wave" } })).is_err()
+        );
+    }
+
+    #[test]
+    fn pad_parses_buttons_sticks_and_the_second_layer() {
+        let p = json!({ "name": "pad", "arguments": { "button": "RSTICK_LEFT", "bumper": true, "times": 2 } });
+        let Ask::Pad { chord, how, .. } = parse_call(&p).unwrap() else {
+            panic!("a pad call")
+        };
+        assert_eq!(chord, PadChord::modified(ControllerButton::RightStickLeft));
+        assert_eq!(how, PadHow::Press(2));
+        assert_eq!(
+            pad_down(chord),
+            [
+                InputEvent::button(ControllerButton::RightShoulder),
+                InputEvent::axis(ControllerAxis::RightX, i16::MIN)
+            ]
+        );
+        let hold = json!({ "name": "pad", "arguments": { "button": "x", "how": "hold" } });
+        assert!(matches!(
+            parse_call(&hold),
+            Ok(Ask::Pad {
+                how: PadHow::Hold,
+                ..
+            })
+        ));
+        assert!(parse_call(&json!({ "name": "pad", "arguments": { "button": "z" } })).is_err());
     }
 
     #[test]

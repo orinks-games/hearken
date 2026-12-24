@@ -1,5 +1,5 @@
 //! Online play between players for Hearken games: rooms with seats, turns
-//! the server orders and verifies, chat, and presence.
+//! the server orders and verifies, chat, presence, and persistent worlds.
 //!
 //! A game creates or joins a [`Room`] through [`Rooms`], waits for its
 //! seats to fill, and plays: each player's turn goes to the server, which
@@ -9,6 +9,8 @@
 //! server replays the whole match with the game's published rules module
 //! and hands the outcome to the game's handler, exactly as it verifies a
 //! solo run. Chat lines ride in the same log.
+//! For shared worlds, a game enters through [`Rooms::zone_enter`] and reads
+//! authoritative movement and nearby players through [`Rooms::zone_snapshot`].
 //!
 //! Nothing here blocks the game loop: requests run on worker threads and
 //! answer through tickets; `Rooms::update` polls watched rooms. Nothing
@@ -20,21 +22,36 @@
 
 mod client;
 mod error;
+#[cfg(feature = "live")]
+pub mod live;
+pub mod lobby;
 mod matches;
 pub mod protocol;
 pub mod transport;
 
+pub use client::zones;
 pub use client::{
-    Answer, Connection, Notice, Room, Rooms, RoomsConfig, Ticket, MAX_IN_FLIGHT, POLL_ACTIVE,
-    POLL_QUIET, QUIET_AFTER,
+    Answer, Connection, Notice, Room, Rooms, RoomsConfig, Ticket, HISTORY_LINES, MAX_IN_FLIGHT,
+    POLL_ACTIVE, POLL_QUIET, PULSE_EVERY, PULSE_FAST, QUIET_AFTER,
 };
 pub use error::RoomsError;
+pub use lobby::{
+    ChannelLine, ChannelSummary, Invite, InviteAnswer, InviteState, Lobby, LobbyNotice, OpenTable,
+    Player, Presence, Side, Standing, Visibility, Whereabouts,
+};
 pub use matches::{Applied, Match, MatchError, Sync};
-pub use protocol::{Event, EventKind, Member, Phase, RoomId, RoomInfo, Seats};
+pub use protocol::{
+    valid_handle, Event, EventKind, Member, Mute, MuteMode, Phase, RoomId, RoomInfo, Seats,
+};
 pub use transport::{Reply, Transport};
+pub use zones::{ZoneAnswer, ZoneDirection, ZoneError, ZonePlayer, ZoneSnapshot};
 
 /// The longest chat line, in characters.
 pub const MAX_CHAT_CHARS: usize = 200;
+/// The longest tag on a chat line, in characters.
+pub const MAX_TAG_CHARS: usize = 64;
+/// The longest channel name, in characters.
+pub const MAX_NAME_CHARS: usize = 32;
 
 /// The letters an invite code is made of: ones a synthesized voice does
 /// not blur (no O/0, I/1/L, S/5, Z/2), as the connect codes use.

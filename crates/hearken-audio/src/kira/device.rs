@@ -24,6 +24,12 @@
 //!
 //! The rules live in [`health`]; the stream's callback only counts itself.
 //!
+//! On a phone the system stops the stream for a call, an alarm or Siri, and
+//! restarts it afterwards only when it says the app should resume. The game
+//! calls [`wake_output`] when the system gives the sound back, and a stream
+//! still silent at the next check is reopened then, instead of after a
+//! backoff that grew while the sound was taken.
+//!
 //! The stream handling follows Kira 0.12's `CpalBackend` (MIT or Apache-2.0).
 
 mod health;
@@ -49,6 +55,28 @@ const RENDERER_RETURN_WAIT: Duration = Duration::from_millis(500);
 /// Stream errors held for the watcher, and the most it reads per check: a
 /// stream that reports errors in a loop must not hold the watcher.
 const ERROR_RING: usize = 64;
+
+/// Times the game said the system gave the sound back.
+static WAKES: AtomicU64 = AtomicU64::new(0);
+static OUTPUT_SUSPENDED: AtomicBool = AtomicBool::new(false);
+
+/// Silence device output and hold off recovery while the system owns audio.
+/// The mixer still processes any callbacks the system delivers.
+pub fn set_output_suspended(suspended: bool) {
+    OUTPUT_SUSPENDED.store(suspended, Ordering::Release);
+}
+
+/// The system gave the sound back (an interruption ended, the app came
+/// forward): a stream that is not playing by the next check is reopened.
+/// Safe from any thread; a stream that is playing is left alone.
+pub fn wake_output() {
+    WAKES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// How many times [`wake_output`] has been called in this process.
+pub fn output_wakes() -> u64 {
+    WAKES.load(Ordering::Relaxed)
+}
 
 /// The default output device, re-opened whenever it changes or fails.
 pub struct DeviceBackend {
@@ -121,14 +149,15 @@ impl Backend for DeviceBackend {
         };
         let mut watcher = Watcher {
             output: Output::Idle(renderer),
-            device_id: device_id(&device),
+            device_id: device_key(&device),
             sample_rate: config.sample_rate,
             failed_opens: 0,
             health: Health::default(),
+            wakes: output_wakes(),
         };
         // The first open reports its error to the caller, as Kira's does, so
         // a machine with no working device starts silent with the notice.
-        watcher.open(&device, config)?;
+        watcher.open(device, config)?;
         let stop = Arc::clone(&self.stop);
         std::thread::Builder::new()
             .name("audio-device".to_string())
@@ -153,6 +182,7 @@ enum Output {
     /// No stream; the renderer waits for a device.
     Idle(Renderer),
     Running {
+        device: Device,
         stream: Stream,
         renderer_back: Consumer<Renderer>,
         errors: Consumer<cpal::Error>,
@@ -175,6 +205,8 @@ struct Watcher {
     failed_opens: u32,
     /// Whether the running stream still plays.
     health: Health,
+    /// [`output_wakes`] as last seen.
+    wakes: u64,
 }
 
 impl Watcher {
@@ -191,6 +223,9 @@ impl Watcher {
     }
 
     fn check(&mut self) {
+        if OUTPUT_SUSPENDED.load(Ordering::Acquire) {
+            return;
+        }
         if let Output::Returning(renderer_back) = &mut self.output {
             let Ok(renderer) = renderer_back.pop() else {
                 return;
@@ -216,6 +251,14 @@ impl Watcher {
                 self.close();
             }
         }
+        // After this check's judgement, so the next interval decides: a
+        // stream the system restarts itself is calling back by then.
+        let wakes = output_wakes();
+        if wakes != self.wakes {
+            self.wakes = wakes;
+            log::info!("audio: the system gave the sound back");
+            self.health.next(Event::Woken);
+        }
         match &self.output {
             Output::Idle(_) => self.reopen(),
             Output::Running { .. } => self.follow_default(),
@@ -230,21 +273,34 @@ impl Watcher {
         if cfg!(target_os = "macos") {
             return;
         }
+        let Some(default) = cpal::default_host().default_output_device() else {
+            return;
+        };
+        let device_changed = device_key(&default) != self.device_id;
+        if !device_changed {
+            let Output::Running { device, .. } = &self.output else {
+                return;
+            };
+            let Ok(config) = device.default_output_config() else {
+                return;
+            };
+            if config.sample_rate() == self.sample_rate {
+                return;
+            }
+        }
         let Ok((device, config)) = default_device() else {
             return;
         };
-        if device_id(&device) != self.device_id || config.sample_rate != self.sample_rate {
-            log::info!("audio: the default sound device changed");
-            self.close();
-            if let Err(e) = self.open(&device, config) {
-                self.note_failed_open(&e);
-            }
+        log::info!("audio: the default sound device changed");
+        self.close();
+        if let Err(e) = self.open(device, config) {
+            self.note_failed_open(&e);
         }
     }
 
     /// Tries the default device again after a disconnect or a failed open.
     fn reopen(&mut self) {
-        let opened = default_device().and_then(|(device, config)| self.open(&device, config));
+        let opened = default_device().and_then(|(device, config)| self.open(device, config));
         match opened {
             Ok(()) => {
                 if self.failed_opens > 0 {
@@ -268,7 +324,7 @@ impl Watcher {
 
     /// Starts a stream on `device`. Only from `Idle`; on failure the
     /// renderer stays idle for the next try.
-    fn open(&mut self, device: &Device, config: StreamConfig) -> Result<(), DeviceError> {
+    fn open(&mut self, device: Device, config: StreamConfig) -> Result<(), DeviceError> {
         let mut renderer = match std::mem::replace(&mut self.output, Output::Moving) {
             Output::Idle(renderer) => renderer,
             other => {
@@ -282,7 +338,7 @@ impl Watcher {
             renderer.on_change_sample_rate(config.sample_rate);
             self.sample_rate = config.sample_rate;
         }
-        self.device_id = device_id(device);
+        self.device_id = device_key(&device);
         let (renderer, renderer_back) = ReturnOnDrop::new(renderer);
         let (mut error_tx, errors) = RingBuffer::new(ERROR_RING);
         let beats = Arc::new(AtomicU64::new(0));
@@ -297,9 +353,11 @@ impl Watcher {
                     if let Some(r) = renderer.get() {
                         r.on_start_processing();
                         r.process(data, channels);
-                    } else {
-                        data.fill(0.0);
+                        if !OUTPUT_SUSPENDED.load(Ordering::Acquire) {
+                            return;
+                        }
                     }
+                    data.fill(0.0);
                 }
             },
             move |error| {
@@ -323,6 +381,7 @@ impl Watcher {
                 }
                 self.health.next(Event::Opened);
                 self.output = Output::Running {
+                    device,
                     stream,
                     renderer_back,
                     errors,
@@ -437,17 +496,161 @@ impl Drop for ReturnOnDrop {
     }
 }
 
+/// Tell macOS CoreAudio HAL to manage its own notification thread instead of
+/// binding to the first calling thread's `CFRunLoop`.
+///
+/// Hearken opens audio streams from background threads that never pump a
+/// `CFRunLoop`. Without `kAudioHardwarePropertyRunLoop = NULL`, CoreAudio HAL
+/// stops delivering device-change notifications and leaves cached default
+/// device IDs stale across sleep or disconnects (returning
+/// `kAudioHardwareBadObjectError`, `OSStatus 560947818`, on every reopen).
+#[cfg(target_os = "macos")]
+fn detach_coreaudio_run_loop() {
+    use std::ffi::c_void;
+    use std::sync::Once;
+
+    #[repr(C)]
+    struct AudioObjectPropertyAddress {
+        selector: u32,
+        scope: u32,
+        element: u32,
+    }
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    extern "C" {
+        fn AudioObjectSetPropertyData(
+            object_id: u32,
+            address: *const AudioObjectPropertyAddress,
+            qualifier_data_size: u32,
+            qualifier_data: *const c_void,
+            data_size: u32,
+            data: *const c_void,
+        ) -> i32;
+    }
+
+    const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+    const K_AUDIO_HARDWARE_PROPERTY_RUN_LOOP: u32 = 0x726e_6c70; // 'rnlp'
+    const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = 0x676c_6f62; // 'glob'
+    const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+
+    static DETACHED: Once = Once::new();
+    DETACHED.call_once(|| {
+        let address = AudioObjectPropertyAddress {
+            selector: K_AUDIO_HARDWARE_PROPERTY_RUN_LOOP,
+            scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let null_run_loop: *const c_void = std::ptr::null();
+        // SAFETY: `address` points to a valid `AudioObjectPropertyAddress` and
+        // `null_run_loop` is a `CFRunLoopRef` (pointer-sized, NULL) matching
+        // `data_size`. Passing NULL instructs CoreAudio HAL to use its own
+        // internal notification thread.
+        let status = unsafe {
+            AudioObjectSetPropertyData(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &address,
+                0,
+                std::ptr::null(),
+                std::mem::size_of::<*const c_void>() as u32,
+                (&null_run_loop as *const *const c_void).cast(),
+            )
+        };
+        if status != 0 {
+            log::debug!("audio: could not detach CoreAudio HAL run loop (OSStatus {status})");
+        }
+    });
+}
+
+/// Returns the system's default output device.
+///
+/// On Windows, cpal 0.18's `default_output_device()` returns a virtual
+/// default-device handle that activates through `ActivateAudioInterfaceAsync`
+/// on the Windows thread pool and registers an `IMMNotificationClient`
+/// callback that initializes pool threads as STA (`RustAudio/cpal#1402`). When
+/// any other thread in the process uses MTA (such as Media Foundation or
+/// XAudio2), later default-device activations fail with `RPC_E_CHANGED_MODE`.
+/// Resolving the default endpoint to its concrete `IMMDevice` from
+/// `output_devices()` activates directly on the calling thread and avoids both
+/// the notification callback and `ActivateAudioInterfaceAsync`; `follow_default`
+/// already tracks default-device changes.
+fn default_output_device() -> Option<Device> {
+    #[cfg(target_os = "macos")]
+    detach_coreaudio_run_loop();
+    let host = cpal::default_host();
+    let default = host.default_output_device()?;
+    #[cfg(target_os = "windows")]
+    if let Ok(devices) = host.output_devices() {
+        // Prefer matching by description name first because cpal 0.18.2's
+        // WASAPI `Device::id()` leaks the `PWSTR` returned by `IMMDevice::GetId`.
+        // Fall back to `id()` only when multiple output devices share a name.
+        if let Ok(default_desc) = default.description() {
+            let default_name = default_desc.name();
+            let mut matches: Vec<Device> = devices
+                .filter(|d| {
+                    d.description()
+                        .is_ok_and(|desc| desc.name() == default_name)
+                })
+                .collect();
+            if matches.len() == 1 {
+                return matches.pop();
+            }
+            if matches.len() > 1 {
+                if let Ok(default_id) = default.id() {
+                    if let Some(specific) = matches
+                        .into_iter()
+                        .find(|d| d.id().ok().as_ref() == Some(&default_id))
+                    {
+                        return Some(specific);
+                    }
+                }
+            }
+        } else if let Ok(default_id) = default.id() {
+            if let Some(specific) = devices
+                .into_iter()
+                .find(|d| d.id().ok().as_ref() == Some(&default_id))
+            {
+                return Some(specific);
+            }
+        }
+    }
+    Some(default)
+}
+
 fn default_device() -> Result<(Device, StreamConfig), DeviceError> {
-    let device = cpal::default_host()
-        .default_output_device()
-        .ok_or(DeviceError::NoDevice)?;
+    let device = default_output_device().ok_or(DeviceError::NoDevice)?;
     let config = device.default_output_config()?.config();
     Ok((device, config))
 }
 
-fn device_id(device: &Device) -> String {
-    device
-        .id()
-        .map(|id| id.to_string())
-        .unwrap_or_else(|_| "unknown device".to_string())
+/// Identifies a device for default-change polling.
+///
+/// On Windows, uses `description().name()` instead of `id()` because cpal
+/// 0.18.2's WASAPI `Device::id()` never frees the `PWSTR` from
+/// `IMMDevice::GetId`, which would leak on every poll tick.
+fn device_key(device: &Device) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        device
+            .description()
+            .map(|d| d.name().to_string())
+            .unwrap_or_else(|_| "unknown device".to_string())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        device
+            .id()
+            .map(|id| id.to_string())
+            .unwrap_or_else(|_| "unknown device".to_string())
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::detach_coreaudio_run_loop;
+
+    #[test]
+    fn detaching_coreaudio_run_loop_is_idempotent() {
+        detach_coreaudio_run_loop();
+        detach_coreaudio_run_loop();
+    }
 }

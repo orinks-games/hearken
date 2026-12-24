@@ -17,12 +17,13 @@ use crate::HelloGame;
 
 /// The Online play menu for Pebbles, for the title to push.
 pub fn online_play() -> OnlinePlayScreen<HelloGame> {
-    OnlinePlayScreen::new(RoomKind::new(
-        "pebbles",
-        "Pebbles",
-        &Setup { pile: 10 },
-        |ctx, id| ctx.push(PebblesMatch::new(id.clone())),
-    ))
+    OnlinePlayScreen::new(pebbles_kind())
+}
+
+pub fn pebbles_kind() -> RoomKind<HelloGame> {
+    RoomKind::new("pebbles", "Pebbles", &Setup { pile: 10 }, |ctx, id| {
+        ctx.push(PebblesMatch::new(id.clone()))
+    })
 }
 
 /// A match in play, or over.
@@ -217,7 +218,8 @@ impl State<HelloGame> for PebblesMatch {
 
     fn help(&self, _ctx: &Ctx<HelloGame>) -> String {
         "Whoever takes the last pebble loses. On your move, 1, 2 or 3 takes that many. \
-         Space repeats where the match stands. Escape goes back to the room; your seat is kept."
+         Space repeats where the match stands. T says a line to the other player and \
+         Shift T reads the chat back. Escape goes back to the room; your seat is kept."
             .to_string()
     }
 }

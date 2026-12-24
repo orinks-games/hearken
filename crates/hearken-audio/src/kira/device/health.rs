@@ -39,6 +39,10 @@ pub(super) enum Event {
     Error(ErrorKind),
     /// The watcher's periodic look at the callback count.
     Check { beats: u64 },
+    /// The system gave the sound back (an interruption ended, the app came
+    /// forward). A stream that the system stopped and did not restart is
+    /// reopened at the next quiet check, not after the backoff.
+    Woken,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +88,13 @@ impl Health {
                     self.warned = true;
                     Verdict::Suspect
                 }
+            }
+            Event::Woken => {
+                self.quiet_checks = 0;
+                self.stalls = 0;
+                self.suspect = true;
+                self.warned = false;
+                Verdict::Keep
             }
             Event::Check { beats } if beats != self.last_beats => {
                 self.last_beats = beats;
@@ -173,6 +184,9 @@ mod tests {
             ("callbacks after stalls report sound back", h(0, 5, false, 3, true), check(4), Resumed, h(4, 0, false, 0, false)),
             ("callbacks with no stall say nothing", h(4, 1, false, 0, false), check(8), Keep, h(8, 0, false, 0, false)),
             ("a new stream starts its count over", h(500, 3, true, 2, true), Event::Opened, Keep, h(0, 0, false, 2, true)),
+            ("the sound given back clears the backoff", h(9, 20, false, 3, true), Event::Woken, Keep, h(9, 0, true, 0, false)),
+            ("and a stream still silent reopens on the next check", h(9, 0, true, 0, false), check(9), STALLED, h(9, 0, true, 1, false)),
+            ("one the system restarted keeps playing", h(9, 0, true, 0, false), check(14), Keep, h(14, 0, false, 0, false)),
         ];
         for (name, start, event, verdict, end) in table {
             let mut health = *start;

@@ -32,7 +32,7 @@ serde_json.workspace = true
 log.workspace = true
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
-zip = { version = "2.6", default-features = false, features = ["deflate"] }
+zip.workspace = true
 ureq = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 

@@ -13,7 +13,7 @@ const PORTABLE_MARKER: &str = "portable.txt";
 
 /// The folder the engine reads sounds from, which `pack = true` ships as
 /// `sounds.pak`.
-const SOUNDS: &str = "sounds";
+pub(crate) const SOUNDS: &str = "sounds";
 
 /// The variable `hearken-pack`'s build script reads the release's key from.
 const PACK_KEY_VAR: &str = "HEARKEN_PACK_KEY";
@@ -30,6 +30,10 @@ pub struct Options {
     pub channel: String,
     /// A Markdown file of release notes for the update manifest.
     pub notes: Option<PathBuf>,
+    /// Added to the package's file names, after the platform, so copies of
+    /// one version built for different channels can be published side by
+    /// side in one GitHub release: `my-game-1.2.0-windows-x64-for-beta.zip`.
+    pub label: Option<String>,
     /// Build as portable (`Some(true)`) or installed (`Some(false)`) for this
     /// release only, whatever the game's `portable` setting says.
     pub portable: Option<bool>,
@@ -40,6 +44,7 @@ impl Default for Options {
         Options {
             channel: hearken_update::DEFAULT_CHANNEL.to_string(),
             notes: None,
+            label: None,
             portable: None,
         }
     }
@@ -70,15 +75,6 @@ fn release_kind(game_portable: bool, requested: Option<bool>, mac_app: bool) -> 
     Kind { portable, suffix }
 }
 
-/// The release's name without its extension: `my-game-1.4.0-windows-x64`,
-/// with `-portable` or `-installed` after it for the other kind.
-fn release_stem(package: &str, version: &str, platform: &str, kind: Kind) -> String {
-    match kind.suffix {
-        Some(suffix) => format!("{package}-{version}-{platform}-{suffix}"),
-        None => format!("{package}-{version}-{platform}"),
-    }
-}
-
 /// Builds the release, stages it under `dist/` and archives it. Returns the
 /// archive's path.
 pub fn release(project: &Project, options: &Options) -> Result<PathBuf, String> {
@@ -87,6 +83,13 @@ pub fn release(project: &Project, options: &Options) -> Result<PathBuf, String> 
             "The channel {:?} may hold only lowercase letters, digits and hyphens, like beta.",
             options.channel
         ));
+    }
+    if let Some(label) = &options.label {
+        if !hearken_update::manifest::is_channel(label) {
+            return Err(format!(
+                "The label {label:?} may hold only lowercase letters, digits and hyphens, like for-beta."
+            ));
+        }
     }
     let notes = match &options.notes {
         Some(path) => read_notes(path)?,
@@ -108,7 +111,9 @@ pub fn release(project: &Project, options: &Options) -> Result<PathBuf, String> 
     let hex = key.as_ref().map(hearken_pack::key_hex).unwrap_or_default();
     // Always passed, empty when the game does not seal, so a key in the
     // developer's shell never reaches a release by accident.
-    let seal = crate::seal_key::release_key(project)?.map(|k| k.to_hex());
+    let seal_key = crate::seal_key::release_key(project)?;
+    let seed = folder_seed(project, seal_key.as_ref())?;
+    let seal = seal_key.map(|k| k.to_hex());
     // The public half goes into the game; the secret signs the manifest.
     let update = crate::update_key::release_key(project)?;
     let kind = release_kind(
@@ -141,7 +146,13 @@ pub fn release(project: &Project, options: &Options) -> Result<PathBuf, String> 
     // The platform part of the name, the one `hearken play --download`
     // looks for and the update manifest names.
     let platform = hearken_update::platform::current();
-    let stem = release_stem(&project.package, &project.version, &platform, kind);
+    let stem = archive_stem(
+        &project.package,
+        &project.version,
+        &platform,
+        kind,
+        options.label.as_deref(),
+    );
     let dist = project.dir.join("dist");
     // An earlier release's module is not this one's.
     let stale = format!("{}-{}-rules-", project.package, project.version);
@@ -183,7 +194,7 @@ pub fn release(project: &Project, options: &Options) -> Result<PathBuf, String> 
         let from = project.dir.join(item);
         if let (Some(key), SOUNDS) = (&key, item.as_str()) {
             if from.is_dir() {
-                pack(&from, &layout.resources, key)?;
+                pack_sounds(&from, &layout.resources, key, seed.as_ref())?;
                 packed = true;
                 continue;
             }
@@ -197,7 +208,12 @@ pub fn release(project: &Project, options: &Options) -> Result<PathBuf, String> 
     if let (Some(key), false) = (&key, packed) {
         // A packed build reads only its pack, so it still gets one.
         println!("Nothing to pack: the release includes no {SOUNDS} folder.");
-        pack(&stage.join(".nothing-to-pack"), &layout.resources, key)?;
+        pack_sounds(
+            &stage.join(".nothing-to-pack"),
+            &layout.resources,
+            key,
+            seed.as_ref(),
+        )?;
     }
     if cfg!(windows) {
         windows_runtime(&project.release_dir(), &stage)?;
@@ -349,14 +365,14 @@ fn kind_check(keeps: bool, suffix: Option<&str>) -> Result<(), String> {
         "This game's Hearken is too old to keep a copy portable or installed when it \
          updates, which {build} needs: with an older updater, a player's copy of the \
          other kind could change kind on its next update and leave its saves behind. \
-         Update it with `cargo update -p hearken`."
+         Update it with `hearken update`."
     ))
 }
 
 /// The update identity a release is built with. Empty, every variable is
 /// still set, so none in the developer's shell reaches a release.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct UpdateIdentity {
+pub(crate) struct UpdateIdentity {
     key: String,
     game: String,
     version: String,
@@ -524,7 +540,7 @@ fn make_archive(dist: &Path, stem: &str) -> Result<PathBuf, String> {
 /// The keys, rules ID and update identity a release's build gets: all
 /// always set, empty when unused, so none in the developer's shell reaches
 /// a release.
-fn key_env<'a>(
+pub(crate) fn key_env<'a>(
     pack: &'a str,
     seal: &'a str,
     rules: &'a str,
@@ -545,13 +561,31 @@ fn key_env<'a>(
 
 /// The rules module's name in `dist`: the game, its version, and the
 /// start of its ID, since each platform's release may build its own.
+/// The package's file name without its extension: `my-game-1.2.0-windows-x64`,
+/// with `-portable` or `-installed` after it for the other kind, and then the
+/// label: `my-game-1.2.0-windows-x64-for-beta`.
+fn archive_stem(
+    package: &str,
+    version: &str,
+    platform: &str,
+    kind: Kind,
+    label: Option<&str>,
+) -> String {
+    let mut stem = format!("{package}-{version}-{platform}");
+    for part in [kind.suffix, label].into_iter().flatten() {
+        stem.push('-');
+        stem.push_str(part);
+    }
+    stem
+}
+
 fn rules_file_name(package: &str, version: &str, id: &str) -> String {
     format!("{package}-{version}-rules-{}.wasm", &id[..id.len().min(12)])
 }
 
 /// Refuses a packed release of a game whose Hearken predates sound packs:
 /// its program could not read `sounds.pak` and would play no sounds.
-fn engine_reads_packs(dir: &Path) -> Result<(), String> {
+pub(crate) fn engine_reads_packs(dir: &Path) -> Result<(), String> {
     let lock = std::fs::read_to_string(dir.join("Cargo.lock")).unwrap_or_default();
     if lock.contains("name = \"hearken-pack\"") {
         Ok(())
@@ -564,13 +598,59 @@ fn engine_reads_packs(dir: &Path) -> Result<(), String> {
     }
 }
 
-/// Writes `sounds` into the stage as `sounds.pak`, checks it opens with
+/// Grouped packs require a reader that understands the new catalog.
+/// Fail before building rather than shipping an old program with no audio.
+fn folder_seed(
+    project: &Project,
+    seal: Option<&hearken_seal::Key>,
+) -> Result<Option<[u8; 32]>, String> {
+    if !project.pack_by_folder {
+        return Ok(None);
+    }
+    let lock = std::fs::read_to_string(project.dir.join("Cargo.lock"))
+        .map_err(|e| format!("Cannot check the game's pack reader: {e}"))?;
+    let mut readers = lock.split("[[package]]").filter(|entry| {
+        entry
+            .lines()
+            .any(|line| line.trim() == "name = \"hearken-pack\"")
+    });
+    let supported = readers.next().is_some_and(|entry| {
+        entry
+            .lines()
+            .any(|line| line.trim().starts_with("version = \"0.2."))
+    });
+    if !supported || readers.next().is_some() {
+        return Err("pack-by-folder requires a single hearken-pack 0.2.x reader. Update the game's Hearken pin and lockfile.".into());
+    }
+    if let Some(key) = seal {
+        return Ok(Some(key.sound_pack_seed(&project.package)));
+    }
+    let key = std::env::var("HEARKEN_PACK_SECRET")
+        .ok()
+        .and_then(|hex| hearken_seal::Key::from_hex(&hex))
+        .ok_or("For pack-by-folder without sealed saves, set HEARKEN_PACK_SECRET to the same 64 random hex digits on each build.")?;
+    Ok(Some(key.sound_pack_seed(&project.package)))
+}
+
+/// Writes the sound pack, checks it opens with
 /// `key`, and copies any file in it that is not a sound (credits, say) loose
 /// into the stage's `sounds` folder.
-fn pack(sounds: &Path, stage: &Path, key: &[u8; 32]) -> Result<(), String> {
+pub(crate) fn pack(sounds: &Path, stage: &Path, key: &[u8; 32]) -> Result<(), String> {
+    pack_sounds(sounds, stage, key, None)
+}
+
+fn pack_sounds(
+    sounds: &Path,
+    stage: &Path,
+    key: &[u8; 32],
+    seed: Option<&[u8; 32]>,
+) -> Result<(), String> {
     let out = stage.join(hearken_pack::FILE_NAME);
-    let written = hearken_pack::write(sounds, &out, key)
-        .map_err(|e| format!("Could not pack {}: {e}", sounds.display()))?;
+    let written = match seed {
+        Some(seed) => hearken_pack::write_grouped(sounds, &out, key, seed),
+        None => hearken_pack::write(sounds, &out, key),
+    }
+    .map_err(|e| format!("Could not pack {}: {e}", sounds.display()))?;
     let pack = hearken_pack::Pack::open(&out, key)
         .map_err(|e| format!("The sound pack does not open: {e}"))?;
     if pack.len() != written.sounds {
@@ -709,7 +789,7 @@ fn vc_arch(arch: &str) -> Option<(&'static str, &'static str)> {
 }
 
 /// Copies a file, or a folder and everything in it.
-fn copy(from: &Path, to: &Path) -> Result<(), String> {
+pub(crate) fn copy(from: &Path, to: &Path) -> Result<(), String> {
     let fail = |e: std::io::Error| format!("Could not copy {}: {e}", from.display());
     if from.is_dir() {
         std::fs::create_dir_all(to).map_err(fail)?;
@@ -728,8 +808,8 @@ fn copy(from: &Path, to: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        directml_notices, engine_reads_packs, keeps_kind, key_env, kind_check, kind_check_for,
-        other_kind_note, read_notes, release_kind, release_stem, require_sdl2, rfc3339,
+        archive_stem, directml_notices, engine_reads_packs, keeps_kind, key_env, kind_check,
+        kind_check_for, other_kind_note, read_notes, release_kind, require_sdl2, rfc3339,
         rules_file_name, vc_arch, write_manifest, Kind, ManifestFor, UpdateIdentity,
     };
 
@@ -801,7 +881,7 @@ mod tests {
         for suffix in [None, Some("portable"), Some("installed")] {
             assert!(kind_check(true, suffix).is_ok());
             let err = kind_check(false, suffix).unwrap_err();
-            assert!(err.contains("cargo update -p hearken"), "{err}");
+            assert!(err.contains("hearken update"), "{err}");
             assert!(err.contains("saves"), "{err}");
             // Building without a flag is no way out any more.
             assert!(!err.contains("--portable"), "{err}");
@@ -861,16 +941,16 @@ mod tests {
         let usual = release_kind(false, None, false);
         let other = release_kind(false, Some(true), false);
         assert_eq!(
-            release_stem("my-game", "1.4.0", "windows-x64", usual),
+            archive_stem("my-game", "1.4.0", "windows-x64", usual, None),
             "my-game-1.4.0-windows-x64"
         );
         assert_eq!(
-            release_stem("my-game", "1.4.0", "windows-x64", other),
+            archive_stem("my-game", "1.4.0", "windows-x64", other, None),
             "my-game-1.4.0-windows-x64-portable"
         );
         let installed = release_kind(true, Some(false), false);
         assert_eq!(
-            release_stem("my-game", "1.4.0", "linux-x64", installed),
+            archive_stem("my-game", "1.4.0", "linux-x64", installed, None),
             "my-game-1.4.0-linux-x64-installed"
         );
     }
@@ -1042,6 +1122,28 @@ mod tests {
     }
 
     #[test]
+    fn a_label_follows_the_platform() {
+        let usual = release_kind(false, None, false);
+        let other = release_kind(false, Some(true), false);
+        assert_eq!(
+            archive_stem("my-game", "1.2.0", "windows-x64", other, Some("for-beta")),
+            "my-game-1.2.0-windows-x64-portable-for-beta"
+        );
+        assert_eq!(
+            archive_stem("my-game", "1.2.0", "windows-x64", usual, None),
+            "my-game-1.2.0-windows-x64"
+        );
+        assert_eq!(
+            archive_stem("my-game", "1.2.0", "windows-x64", usual, Some("for-beta")),
+            "my-game-1.2.0-windows-x64-for-beta"
+        );
+        assert_eq!(
+            hearken_update::index::index_name("my-game-1.2.0-windows-x64-for-beta.zip").as_deref(),
+            Some("my-game-1.2.0-windows-x64-for-beta.index.json")
+        );
+    }
+
+    #[test]
     fn names_match_what_play_downloads() {
         let platform = hearken_update::platform::name;
         assert_eq!(platform("windows", "x86_64"), "windows-x64");
@@ -1051,3 +1153,6 @@ mod tests {
         assert_eq!(platform("macos", "x86_64"), "macos");
     }
 }
+
+#[cfg(test)]
+mod pack_tests;

@@ -8,7 +8,7 @@
 //! state ([`Connection`]): polling, or offline after two polls in a row
 //! got no answer, spoken once by whichever screen is open.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,10 +16,13 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::error::RoomsError;
-use crate::protocol::{Event, EventKind, Phase, RoomId, RoomInfo};
-#[cfg(not(feature = "http"))]
-use crate::transport::Reply;
-use crate::transport::Transport;
+use crate::lobby::{self, Invite, InviteAnswer, Lobby, LobbyNotice, Visibility, Whereabouts};
+use crate::protocol::{Event, EventKind, Mute, MuteMode, Phase, RoomId, RoomInfo};
+use crate::transport::{Reply, Transport};
+
+mod actions;
+pub mod zones;
+use zones::{ZoneRequest, ZoneState};
 
 /// Where a game's rooms server is, and what to call it out loud.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +68,12 @@ pub enum Answer {
     List(Vec<RoomInfo>),
     /// The sequence number an event was stored at (turn, chat, leave, finish).
     Seq(u64),
+    /// The players the player has muted or blocked (mutes).
+    Mutes(Vec<Mute>),
+    /// Done, with nothing more to say (set_mute, report, set_friend).
+    Done,
+    /// An invite as it now stands (invite, answer_invite but accept).
+    Invite(Invite),
 }
 
 /// What changed in `update`, for a screen to speak.
@@ -91,8 +100,44 @@ pub const QUIET_AFTER: Duration = Duration::from_secs(60);
 pub const MAX_IN_FLIGHT: usize = 8;
 /// Events kept per room in memory; older ones are dropped from the front.
 pub const MAX_KEPT_EVENTS: usize = 4096;
+/// The lines read back when a channel is first watched: what was said
+/// before the player came in.
+pub const HISTORY_LINES: usize = 20;
 /// Finished answers kept until the game takes them.
 const MAX_KEPT_ANSWERS: usize = 64;
+/// The pulse's pace when the server names none: once a minute.
+pub const PULSE_EVERY: Duration = Duration::from_secs(60);
+/// The pulse's pace while a lobby screen is open.
+pub const PULSE_FAST: Duration = Duration::from_secs(10);
+/// The soonest one pulse follows another, however often one is asked for.
+const PULSE_GAP: Duration = Duration::from_secs(3);
+/// Lobby notices kept until the game takes them.
+const MAX_LOBBY_NOTICES: usize = 32;
+
+/// The pulse: on or off, where the player is, and what came back last.
+#[derive(Debug, Default)]
+struct Pulse {
+    on: bool,
+    whereabouts: Whereabouts,
+    show: Visibility,
+    /// The server's pace, from its last answer.
+    every: Option<Duration>,
+    fast: bool,
+    ticket: Option<Ticket>,
+    /// When to pulse next; `None` is at the next `update`.
+    next: Option<Instant>,
+    last_sent: Option<Instant>,
+    lobby: Option<Lobby>,
+    /// Counts the answers taken, so a screen can tell the lobby changed.
+    generation: u64,
+    notices: VecDeque<LobbyNotice>,
+    /// Invites whose notice was given, to tell the server on the next pulse.
+    heard: Vec<String>,
+    /// Sent with the pulse on its way, cleared once it is answered.
+    heard_sent: Vec<String>,
+    /// Named channels to ask after: (kind, name).
+    channels: Vec<(String, String)>,
+}
 
 /// What the client knows about one room the player is in.
 #[derive(Debug)]
@@ -105,6 +150,12 @@ pub struct Room {
     /// When to poll next; `None` is at the next `update`.
     next_poll: Option<Instant>,
     changed_at: Instant,
+    /// How many past lines to read before polling onward: a channel
+    /// first watched starts from its recent history, not its first line.
+    history: Option<usize>,
+    /// The last seq of the history read when the room was first watched:
+    /// lines up to here were said before the player came in.
+    history_to: u64,
 }
 
 impl Room {
@@ -116,7 +167,15 @@ impl Room {
             poll: None,
             next_poll: None,
             changed_at: now,
+            history: None,
+            history_to: 0,
         }
+    }
+
+    /// The last seq of the past lines read on joining a channel: lines up
+    /// to it were said before the player came in, and are not news.
+    pub fn history_to(&self) -> u64 {
+        self.history_to
     }
 
     pub fn id(&self) -> &RoomId {
@@ -141,6 +200,11 @@ impl Room {
     /// Events after `seq`, in order.
     pub fn events_after(&self, seq: u64) -> impl Iterator<Item = &Event> {
         self.events.iter().filter(move |e| e.seq > seq)
+    }
+
+    /// Chat events read so far, oldest first.
+    pub fn chat_events(&self) -> impl Iterator<Item = &Event> {
+        self.events.iter().filter(|e| e.kind == EventKind::Chat)
     }
 
     /// Chat lines read so far, oldest first, as `(name, text)`.
@@ -185,10 +249,18 @@ enum Request {
     Start,
     Post(RoomId),
     Poll(RoomId),
+    Mutes,
+    SetMute,
+    Report,
+    Pulse,
+    Invite,
+    AnswerInvite,
+    Friend,
+    Zone(ZoneRequest),
 }
 
 enum Msg {
-    Done(Ticket, u64, Result<Value, RoomsError>),
+    Done(Ticket, u64, Result<Reply, String>),
 }
 
 /// The game's rooms client. One per game, at `ctx.rooms` in hearken-app.
@@ -205,9 +277,19 @@ pub struct Rooms {
     in_flight: HashMap<Ticket, Request>,
     done: VecDeque<(Ticket, Result<Answer, RoomsError>)>,
     rooms: BTreeMap<RoomId, Room>,
+    /// The room the player is looking at: the one chat keys send to.
+    focus: Option<RoomId>,
+    /// The rooms the last list answer named, for a game that reads them
+    /// (a match that ended while the player was elsewhere).
+    listed: Vec<RoomInfo>,
     connection: Connection,
     poll_failures: u32,
     signed_out: bool,
+    pulse: Pulse,
+    zone: ZoneState,
+    /// Handles the player has muted, blocked or reported, as far as this
+    /// client knows: their lines already read are hidden too.
+    hidden: BTreeSet<String>,
 }
 
 impl Rooms {
@@ -228,9 +310,14 @@ impl Rooms {
             in_flight: HashMap::new(),
             done: VecDeque::new(),
             rooms: BTreeMap::new(),
+            focus: None,
+            listed: Vec::new(),
             connection: Connection::Polling,
             poll_failures: 0,
             signed_out: false,
+            pulse: Pulse::default(),
+            zone: ZoneState::default(),
+            hidden: BTreeSet::new(),
         }
     }
 
@@ -240,7 +327,7 @@ impl Rooms {
     }
 
     /// The bearer token the player holds: an account's or a guest's. `None`
-    /// forgets it and every room with it.
+    /// forgets it, every room, and the current shared-world session.
     pub fn set_token(&mut self, token: Option<String>) {
         if self.token == token {
             return;
@@ -249,7 +336,17 @@ impl Rooms {
         self.token_gen += 1;
         self.signed_out = false;
         self.rooms.clear();
+        self.focus = None;
+        self.listed.clear();
         self.in_flight.clear();
+        self.zone = ZoneState::default();
+        // A new player: their lobby starts afresh, with an arrival.
+        self.pulse.lobby = None;
+        self.pulse.ticket = None;
+        self.pulse.next = None;
+        self.pulse.notices.clear();
+        self.pulse.heard.clear();
+        self.pulse.heard_sent.clear();
     }
 
     /// Whether the game has a rooms server.
@@ -282,6 +379,12 @@ impl Rooms {
         self.rooms.values()
     }
 
+    /// The player's rooms as the last list answer named them, newest first;
+    /// empty until one arrives, and again after the token changes.
+    pub fn listed(&self) -> &[RoomInfo] {
+        &self.listed
+    }
+
     pub fn room(&self, id: &RoomId) -> Option<&Room> {
         self.rooms.get(id)
     }
@@ -290,6 +393,27 @@ impl Rooms {
     /// is done with a finished one.
     pub fn forget(&mut self, id: &RoomId) {
         self.rooms.remove(id);
+        if self.focus.as_ref() == Some(id) {
+            self.focus = None;
+        }
+    }
+
+    /// The room the player is looking at, if any: the last one watched,
+    /// until it is unwatched or forgotten. Chat keys send here.
+    pub fn focus(&self) -> Option<&RoomId> {
+        self.focus
+            .as_ref()
+            .filter(|id| self.rooms.contains_key(*id))
+    }
+
+    /// The room the player is looking at, itself.
+    pub fn focused(&self) -> Option<&Room> {
+        self.focus().and_then(|id| self.rooms.get(id))
+    }
+
+    /// Points the chat keys at `id` without watching it.
+    pub fn set_focus(&mut self, id: Option<RoomId>) {
+        self.focus = id;
     }
 
     /// Takes in a room the player is in from a `list` answer, so it can be
@@ -320,132 +444,6 @@ impl Rooms {
         Ok(config)
     }
 
-    /// A new room of `kind`, with `context` for the handler and `open` to
-    /// list it for Play with anyone. Answers [`Answer::Room`].
-    pub fn create(
-        &mut self,
-        kind: &str,
-        context: &impl serde::Serialize,
-        open: bool,
-    ) -> Result<Ticket, RoomsError> {
-        let config = self.ready(Some(kind))?;
-        let context = serde_json::to_value(context).map_err(|_| RoomsError::BadKind)?;
-        let url = config.endpoint(&format!("rooms?kind={kind}"));
-        Ok(self.send(
-            Request::Create,
-            Method::Post(json!({ "context": context, "open": open })),
-            url,
-        ))
-    }
-
-    /// Takes a seat in the room with invite `code`. Answers [`Answer::Room`].
-    pub fn join(&mut self, code: &str) -> Result<Ticket, RoomsError> {
-        let config = self.ready(None)?;
-        let code = crate::normalize_code(code).ok_or(RoomsError::BadCode)?;
-        let url = config.endpoint("rooms/join");
-        Ok(self.send(Request::Join, Method::Post(json!({ "code": code })), url))
-    }
-
-    /// Joins an open room of `kind` that is waiting, or makes one. Answers
-    /// [`Answer::Room`].
-    pub fn find(&mut self, kind: &str) -> Result<Ticket, RoomsError> {
-        let config = self.ready(Some(kind))?;
-        let url = config.endpoint(&format!("rooms/find?kind={kind}"));
-        Ok(self.send(Request::Find, Method::Post(json!({})), url))
-    }
-
-    /// The player's rooms, newest first. Answers [`Answer::List`], and
-    /// refreshes every room this client knows.
-    pub fn list(&mut self) -> Result<Ticket, RoomsError> {
-        let config = self.ready(None)?;
-        let url = config.endpoint("rooms");
-        Ok(self.send(Request::List, Method::Get, url))
-    }
-
-    /// Starts the room, as its host, once enough seats are filled.
-    pub fn start(&mut self, id: &RoomId) -> Result<Ticket, RoomsError> {
-        let config = self.ready(None)?;
-        let url = config.endpoint(&format!("rooms/{id}/start"));
-        Ok(self.send(Request::Start, Method::Post(json!({})), url))
-    }
-
-    /// Sends a move: the game's inputs as `(code, value)` pairs, codes at
-    /// or below [`hearken_replay::MAX_SEATED_CODE`]. The server orders it
-    /// and stamps the seat. Answers [`Answer::Seq`]; the turn itself
-    /// arrives as an event on the next poll.
-    pub fn post_turn(&mut self, id: &RoomId, inputs: &[(u16, i32)]) -> Result<Ticket, RoomsError> {
-        let config = self.ready(None)?;
-        if inputs
-            .iter()
-            .any(|(code, _)| *code > hearken_replay::MAX_SEATED_CODE)
-        {
-            return Err(RoomsError::BadKind);
-        }
-        let url = config.endpoint(&format!("rooms/{id}/events"));
-        let body = json!({ "type": "turn", "inputs": inputs });
-        Ok(self.send(Request::Post(id.clone()), Method::Post(body), url))
-    }
-
-    /// Sends a line of chat. Answers [`Answer::Seq`].
-    pub fn say(&mut self, id: &RoomId, text: &str) -> Result<Ticket, RoomsError> {
-        let config = self.ready(None)?;
-        let text = crate::clean_text(text, crate::MAX_CHAT_CHARS);
-        if text.is_empty() {
-            return Err(RoomsError::Refused {
-                code: "empty".into(),
-                message: Some("Nothing to send.".into()),
-            });
-        }
-        let url = config.endpoint(&format!("rooms/{id}/events"));
-        Ok(self.send(
-            Request::Post(id.clone()),
-            Method::Post(json!({ "type": "chat", "text": text })),
-            url,
-        ))
-    }
-
-    /// Leaves the room: a waiting room frees the seat, a match forfeits it.
-    /// Answers [`Answer::Seq`]. The room stays known until `forget`.
-    pub fn leave(&mut self, id: &RoomId) -> Result<Ticket, RoomsError> {
-        let config = self.ready(None)?;
-        let url = config.endpoint(&format!("rooms/{id}/events"));
-        Ok(self.send(
-            Request::Post(id.clone()),
-            Method::Post(json!({ "type": "leave" })),
-            url,
-        ))
-    }
-
-    /// Tells the server the rules have finished, for a kind whose handler
-    /// does not replay after each turn. Answers [`Answer::Seq`].
-    pub fn finish(&mut self, id: &RoomId) -> Result<Ticket, RoomsError> {
-        let config = self.ready(None)?;
-        let url = config.endpoint(&format!("rooms/{id}/events"));
-        Ok(self.send(
-            Request::Post(id.clone()),
-            Method::Post(json!({ "type": "finish" })),
-            url,
-        ))
-    }
-
-    /// Polls `id` while `on`: a room screen watches its room, and stops
-    /// when it closes. A watched room is polled at once.
-    pub fn watch(&mut self, id: &RoomId, on: bool) {
-        if let Some(room) = self.rooms.get_mut(id) {
-            room.watched = on;
-            if on {
-                room.next_poll = None;
-            }
-        }
-    }
-
-    /// Polls `id` now, watched or not.
-    pub fn refresh(&mut self, id: &RoomId) {
-        if let Some(room) = self.rooms.get_mut(id) {
-            room.next_poll = None;
-        }
-    }
-
     /// Whether `ticket` is still on its way.
     pub fn is_pending(&self, ticket: Ticket) -> bool {
         self.in_flight.contains_key(&ticket)
@@ -471,16 +469,7 @@ impl Rooms {
                 Method::Post(body) => transport.post(&url, token.as_deref(), body),
                 Method::Get => transport.get(&url, token.as_deref()),
             };
-            let answer = match sent {
-                Err(e) => {
-                    log::info!("rooms: no answer from the server: {e}");
-                    Err(RoomsError::Offline)
-                }
-                Ok(reply) if reply.status == 200 && reply.body["ok"] == true => Ok(reply.body),
-                Ok(reply) if reply.status == 200 => Err(RoomsError::Unavailable),
-                Ok(reply) => Err(RoomsError::from_reply(&reply)),
-            };
-            let _ = tx.send(Msg::Done(ticket, generation, answer));
+            let _ = tx.send(Msg::Done(ticket, generation, sent));
         });
         ticket
     }
@@ -493,17 +482,31 @@ impl Rooms {
     /// `update` at `now`, for tests that drive the clock.
     pub fn update_at(&mut self, now: Instant) -> Vec<Notice> {
         let mut notices = Vec::new();
-        while let Ok(Msg::Done(ticket, generation, answer)) = self.rx.try_recv() {
+        while let Ok(Msg::Done(ticket, generation, sent)) = self.rx.try_recv() {
             let Some(request) = self.in_flight.remove(&ticket) else {
                 continue;
             };
             if generation != self.token_gen {
                 continue;
             }
+            if let Request::Zone(action) = request {
+                self.signed_out |= self.zone.finish(ticket, action, sent);
+                continue;
+            }
+            let answer = match sent {
+                Err(e) => {
+                    log::info!("rooms: no answer from the server: {e}");
+                    Err(RoomsError::Offline)
+                }
+                Ok(reply) if reply.status == 200 && reply.body["ok"] == true => Ok(reply.body),
+                Ok(reply) if reply.status == 200 => Err(RoomsError::Unavailable),
+                Ok(reply) => Err(RoomsError::from_reply(&reply)),
+            };
             if answer == Err(RoomsError::SignedOut) {
                 self.signed_out = true;
             }
             match request {
+                Request::Zone(_) => unreachable!("zone replies are handled above"),
                 Request::Poll(id) => self.finish_poll(&id, answer, now, &mut notices),
                 Request::Create | Request::Join | Request::Find | Request::Start => {
                     let result = answer.and_then(|body| {
@@ -526,8 +529,54 @@ impl Rooms {
                                 self.take_info(info.clone(), now, &mut notices);
                             }
                         }
+                        self.listed = list.clone();
                         Ok(Answer::List(list))
                     });
+                    self.keep(ticket, result);
+                }
+                Request::Mutes => {
+                    let result = answer.and_then(|body| {
+                        let list: Vec<Mute> = body
+                            .get("mutes")
+                            .cloned()
+                            .and_then(|v| serde_json::from_value(v).ok())
+                            .ok_or(RoomsError::Unavailable)?;
+                        self.hidden = list.iter().map(|m| m.handle.clone()).collect();
+                        Ok(Answer::Mutes(list))
+                    });
+                    self.keep(ticket, result);
+                }
+                Request::Pulse => self.finish_pulse(ticket, answer, now, &mut notices),
+                Request::Invite | Request::AnswerInvite => {
+                    let result = answer.and_then(|body| {
+                        if let Ok(info) = read_room(&body) {
+                            let id = info.id.clone();
+                            self.take_info(info, now, &mut notices);
+                            return Ok(Answer::Room(id));
+                        }
+                        body.get("invite")
+                            .cloned()
+                            .and_then(|v| serde_json::from_value(v).ok())
+                            .map(Answer::Invite)
+                            .ok_or(RoomsError::Unavailable)
+                    });
+                    self.pulse.next = None;
+                    self.keep(ticket, result);
+                }
+                Request::Friend => {
+                    let result = answer.map(|_| Answer::Done);
+                    self.pulse.next = None;
+                    self.keep(ticket, result);
+                }
+                Request::SetMute | Request::Report => {
+                    let result = answer.map(|_| Answer::Done);
+                    if matches!(request, Request::SetMute) && result.is_ok() {
+                        // What the player hears changed: read the watched
+                        // rooms again from where they are.
+                        for room in self.rooms.values_mut().filter(|r| r.watched) {
+                            room.next_poll = None;
+                        }
+                    }
                     self.keep(ticket, result);
                 }
                 Request::Post(id) => {
@@ -548,6 +597,7 @@ impl Rooms {
             }
         }
         self.schedule_polls(now);
+        self.schedule_pulse(now);
         notices
     }
 
@@ -605,11 +655,23 @@ impl Rooms {
                     .cloned()
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default();
+                let history = room.history.take().is_some();
                 if let Some(first) = room.absorb(events) {
                     room.changed_at = now;
                     notices.push(Notice::Events(id.clone(), first));
                 }
-                let more = body["more"] == true;
+                // The page covered up to `read_to`, lines the player does
+                // not hear included: a marker there keeps the client from
+                // asking for them again.
+                if let Some(to) = body["read_to"].as_u64() {
+                    if to > room.read_seq() {
+                        room.events.push(Event::marker(to));
+                    }
+                }
+                if history {
+                    room.history_to = room.read_seq();
+                }
+                let more = !history && body["more"] == true;
                 if let Ok(info) = read_room(&body) {
                     self.take_info(info, now, notices);
                 }
@@ -647,17 +709,20 @@ impl Rooms {
         if self.token.is_none() {
             return;
         }
-        let due: Vec<(RoomId, u64)> = self
+        let due: Vec<(RoomId, u64, Option<usize>)> = self
             .rooms
             .values()
             .filter(|r| r.watched && r.poll.is_none() && r.next_poll.is_none_or(|t| t <= now))
-            .map(|r| (r.info.id.clone(), r.read_seq()))
+            .map(|r| (r.info.id.clone(), r.read_seq(), r.history))
             .collect();
-        for (id, after) in due {
+        for (id, after, history) in due {
             if self.in_flight.len() >= MAX_IN_FLIGHT {
                 break;
             }
-            let url = config.endpoint(&format!("rooms/{id}?after={after}"));
+            let url = match history {
+                Some(last) => config.endpoint(&format!("rooms/{id}?last={last}&only=chat")),
+                None => config.endpoint(&format!("rooms/{id}?after={after}")),
+            };
             let ticket = self.send(Request::Poll(id.clone()), Method::Get, url);
             if let Some(room) = self.rooms.get_mut(&id) {
                 room.poll = Some(ticket);
@@ -687,6 +752,27 @@ impl Rooms {
                 format!(", {} in flight", self.in_flight.len())
             }
         )];
+        if self.pulse.on {
+            let w = &self.pulse.whereabouts;
+            out.push(match &self.pulse.lobby {
+                Some(l) => format!(
+                    "lobby: {} {}, show {}, {} here, {} friends, {} invites, {} waiting, {} open",
+                    w.presence.name(),
+                    w.game.as_deref().unwrap_or("-"),
+                    self.pulse.show.name(),
+                    l.here.len(),
+                    l.friends.len(),
+                    l.invites.len(),
+                    l.waiting(),
+                    l.open.len()
+                ),
+                None => format!(
+                    "lobby: {} {}, no pulse answered yet",
+                    w.presence.name(),
+                    w.game.as_deref().unwrap_or("-")
+                ),
+            });
+        }
         for room in self.rooms.values() {
             out.push(format!(
                 "room {} {}: {:?}, seq {} read {}{}{}",
@@ -722,6 +808,20 @@ impl Transport for NoTransport {
     fn get(&self, _url: &str, _token: Option<&str>) -> Result<Reply, String> {
         Err("built without the http feature".into())
     }
+}
+
+/// `text` as a URL query value: letters, digits and a few marks as they
+/// are, everything else as UTF-8 percent escapes.
+fn percent_encode(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn read_room(body: &Value) -> Result<RoomInfo, RoomsError> {

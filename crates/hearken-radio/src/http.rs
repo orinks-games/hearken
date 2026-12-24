@@ -128,7 +128,7 @@ fn call(url: &str, opts: &StreamOptions, gzip: bool) -> Result<Response, Fault> 
 /// TLS that checks a station's certificate the way the operating system
 /// does, as a browser would: Windows and macOS fetch an intermediate
 /// certificate a station's server leaves out, which many station servers
-/// do. None (ureq's own check, against the system's roots) where the
+/// do. None (ureq's own check, against the bundled roots) where the
 /// platform's verifier cannot start. Built once.
 fn platform_tls() -> Option<Arc<rustls::ClientConfig>> {
     static CONFIG: OnceLock<Option<Arc<rustls::ClientConfig>>> = OnceLock::new();

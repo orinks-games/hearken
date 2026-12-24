@@ -186,6 +186,22 @@ fn a_voice_that_cannot_report_leaves_the_estimate() {
 }
 
 #[test]
+fn speech_reports_says_whether_the_voice_answers() {
+    let mut h = start();
+    assert!(
+        !h.app.ctx.speech_reports(),
+        "nothing said, nothing reported"
+    );
+    h.app.ctx.say(LINE);
+    run(&mut h, 1.0, 0.1);
+    assert!(!h.app.ctx.speech_reports(), "a voice that cannot report");
+    h.speech.borrow_mut().set_voice_speaking(Some(true));
+    h.app.ctx.say(LINE);
+    run(&mut h, 0.3, 0.1);
+    assert!(h.app.ctx.speech_reports(), "a voice that reports");
+}
+
+#[test]
 fn the_voice_is_asked_only_by_a_game_that_waits_and_only_after_speech() {
     let mut h = start();
     h.app.ctx.say(LINE);

@@ -137,6 +137,20 @@ jobs:
         run: cargo check -p hearken --features fdk-aac --locked
       - name: Tests
         run: cargo test --workspace --locked
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
+        with:
+          node-version: 24
+      - name: Live client, radio and two-player game
+        if: runner.os == 'Linux'
+        run: |
+          npm ci --prefix server --omit=dev --ignore-scripts
+          cargo test -p hearken-rooms -p hearken-comms --features live --locked
+          cargo clippy -p hearken-rooms -p hearken-comms -p hello-hearken --features live,hello-hearken/lobby --all-targets --locked -- -D warnings
+          node server/test/live-wire.js
+          rustup target add wasm32-unknown-unknown
+          cargo build -p hearken-replay --example pebbles --target wasm32-unknown-unknown --release --locked
+          node server/test/live-wire.js --lobby
       # The agent server is behind a feature no workspace crate turns on, so
       # the run above skips its tests (lockstep among them).
       - name: Agent server tests
@@ -151,6 +165,10 @@ jobs:
         run: cargo test -p hearken-discord --features ipc --locked
       - name: Discord clippy
         run: cargo clippy -p hearken-app --features discord --all-targets --locked -- -D warnings
+      - name: Game Center tests
+        run: cargo test -p hearken-game-center --locked
+      - name: Game Center clippy
+        run: cargo clippy -p hearken-app --features game-center --all-targets --locked -- -D warnings
       # Online play is behind a feature no workspace crate turns on either.
       - name: Online tests
         if: runner.os == 'Linux'
@@ -198,12 +216,17 @@ jobs:
       - run: cargo build -p hearken-replay --example coin-dash --example pebbles --target wasm32-unknown-unknown --release --locked
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
+      - name: Install server and local Worker test dependencies
+        working-directory: server
+        run: npm ci --ignore-scripts
       - name: Server library tests
         working-directory: server
         env:
           HEARKEN_REQUIRE_WASM: "1"
         run: npm test
+      - name: Two clients in a shared zone
+        run: node server/test/zone-wire.js
 
   # hearken-voice: local-tts and ONNX Runtime build, Kokoro speaks a line
   # that hearken-audio decodes, the Voice service's tests pass, and a whole

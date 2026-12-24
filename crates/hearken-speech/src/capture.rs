@@ -63,6 +63,7 @@ pub struct CaptureProfile {
     pub supports_pitch: bool,
     pub supports_volume: bool,
     pub event_supports_rate: bool,
+    pub event_supports_pan: bool,
     pub event_backend_options: Vec<String>,
     /// What `main_backend_options` answers. Choosing one of these with
     /// `select_main_backend` makes `backend_name` answer with it.
@@ -81,6 +82,7 @@ impl CaptureProfile {
             supports_pitch: false,
             supports_volume: false,
             event_supports_rate: false,
+            event_supports_pan: false,
             event_backend_options: Vec::new(),
             main_backend_options: Vec::new(),
             voice_names: Vec::new(),
@@ -97,6 +99,7 @@ impl CaptureProfile {
             supports_pitch: true,
             supports_volume: true,
             event_supports_rate: true,
+            event_supports_pan: true,
             event_backend_options: vec!["OneCore".to_string(), "SAPI".to_string()],
             main_backend_options: ["NVDA", "OneCore", "SAPI", "Genny"]
                 .map(str::to_string)
@@ -131,6 +134,7 @@ pub struct CaptureSpeech {
     stop_calls: u32,
     previews: Vec<(String, String, bool)>,
     configure_calls: Vec<ConfigureCall>,
+    event_pan_calls: Vec<f64>,
     refresh_requests: u32,
     shutdown_calls: u32,
     /// What `event_voice_report` answers; `None` until a test scripts it.
@@ -182,6 +186,7 @@ impl CaptureSpeech {
             stop_calls: 0,
             previews: Vec::new(),
             configure_calls: Vec::new(),
+            event_pan_calls: Vec::new(),
             refresh_requests: 0,
             shutdown_calls: 0,
             voice_speaking: None,
@@ -422,6 +427,10 @@ impl CaptureSpeech {
         &self.configure_calls
     }
 
+    pub fn event_pan_calls(&self) -> &[f64] {
+        &self.event_pan_calls
+    }
+
     pub fn refresh_requests(&self) -> u32 {
         self.refresh_requests
     }
@@ -519,6 +528,14 @@ impl SpeechSink for CaptureSpeech {
 
     fn event_supports_rate(&self) -> bool {
         self.has_separate_event_voice() && self.profile.event_supports_rate
+    }
+
+    fn event_supports_pan(&self) -> bool {
+        self.has_separate_event_voice() && self.profile.event_supports_pan
+    }
+
+    fn set_event_pan(&mut self, pan: f64) {
+        self.event_pan_calls.push(crate::pan::normalize_pan(pan));
     }
 
     fn event_backend_options(&self) -> Vec<String> {
@@ -703,6 +720,12 @@ impl SpeechSink for SharedCapture {
     }
     fn event_supports_rate(&self) -> bool {
         self.0.borrow().event_supports_rate()
+    }
+    fn event_supports_pan(&self) -> bool {
+        self.0.borrow().event_supports_pan()
+    }
+    fn set_event_pan(&mut self, pan: f64) {
+        self.0.borrow_mut().set_event_pan(pan)
     }
     fn event_backend_options(&self) -> Vec<String> {
         self.0.borrow().event_backend_options()

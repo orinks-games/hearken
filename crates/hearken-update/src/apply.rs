@@ -104,7 +104,9 @@ goto unlock
 :unlocked
 >>%log% echo %date% %time% the game closed; waited %tries% seconds for the program to be free
 copy /y "{staging}\{journal}" "{dst}\{journal}" >NUL || goto nojournal
-robocopy "{src}" "{dst}" /E /XD saves /XF "{exe}" /R:30 /W:2 /NP /NDL /NFL /NJH /LOG+:%log% >NUL
+rem The same size and timestamp can hide new bytes. Include matching
+rem entries, including changes to attributes or NTFS change time, both ways.
+robocopy "{src}" "{dst}" /E /XD saves /XF "{exe}" /IS /IT /IM /R:30 /W:2 /NP /NDL /NFL /NJH /LOG+:%log% >NUL
 set code=%errorlevel%
 if %code% GEQ 8 goto failed
 set tries=0
@@ -130,7 +132,7 @@ goto start
 rem The journal stays, and so does the backup: the game puts it back.
 >>%log% echo %date% %time% copying the update failed, code %code%; putting the backup back
 del "{dst}\{exe}.update-new" 2>NUL
-robocopy "{backup}" "{dst}" /E /XD saves /R:30 /W:2 /NP /NDL /NFL /NJH /LOG+:%log% >NUL
+robocopy "{backup}" "{dst}" /E /XD saves /IS /IT /IM /R:30 /W:2 /NP /NDL /NFL /NJH /LOG+:%log% >NUL
 start "" /D "{dst}" "{dst}\{exe}"
 exit /b
 "#;
@@ -711,6 +713,7 @@ mod tests {
             text.contains(r#"2>NUL (>>"C:\Games\100%% Fun\my-game.exe" call ) && goto unlocked"#)
         );
         assert!(text.contains("/R:30 /W:2 /NP /NDL /NFL /NJH /LOG+:%log%"));
+        assert_eq!(text.matches(" /IS /IT /IM /R:30 ").count(), 2);
         let unlock = text.find(":unlock").unwrap();
         assert!(unlock < journal);
         assert!(text.contains("if %tries% GEQ 30 goto failed"));

@@ -22,6 +22,8 @@
 
 mod output;
 
+pub use output::wake_output;
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;

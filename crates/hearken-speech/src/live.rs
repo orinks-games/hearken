@@ -65,6 +65,10 @@ pub struct Speech {
     /// unavailability is logged once rather than at every probe's retry.
     event_unavailable: Option<String>,
     config: SpeechConfig,
+    /// Stereo pan for the driving event voice, `-1.0` (left) to `+1.0` (right).
+    event_pan: f64,
+    /// Lazy stereo output player for panned `speak_to_memory` utterances.
+    panned_player: Option<crate::pan::PannedPlayer>,
     /// Settings > Speech, "Output: braille only". Kept on the object rather
     /// than the backend so it survives a backend swap the way `config` does.
     braille_only: bool,
@@ -164,6 +168,8 @@ impl Speech {
             event_pref: None,
             event_unavailable: None,
             config: SpeechConfig::default(),
+            event_pan: 0.0,
+            panned_player: None,
             braille_only: false,
             refresh_timer: 0.0,
             narrator_probe: narrator_running,
@@ -216,6 +222,8 @@ impl Speech {
             event_pref: None,
             event_unavailable: None,
             config: SpeechConfig::default(),
+            event_pan: 0.0,
+            panned_player: None,
             braille_only: false,
             refresh_timer: 0.0,
             narrator_probe: narrator_running,
@@ -225,6 +233,17 @@ impl Speech {
                 stream_transcript: String::new(),
             },
         }
+    }
+
+    /// Install a pre-built [`crate::pan::PannedPlayer`] (e.g. an offline
+    /// player in unit tests so panned utterances do not open an audio device).
+    pub fn set_panned_player(&mut self, player: crate::pan::PannedPlayer) {
+        self.panned_player = Some(player);
+    }
+
+    /// Access the panned player if one has been created (for tests).
+    pub fn panned_player(&self) -> Option<&crate::pan::PannedPlayer> {
+        self.panned_player.as_ref()
     }
 
     /// Replace the Narrator probe (tests only): `|| true` stands Narrator
@@ -373,6 +392,12 @@ impl Speech {
 
     fn speak_with_backend(backend: &mut dyn VoiceBackend, text: &str, interrupt: bool) -> bool {
         let features = backend.features();
+        if super::output_suspended() {
+            if features.supports_braille {
+                let _ = backend.braille(text);
+            }
+            return true;
+        }
         let result = if features.supports_speak && features.supports_braille {
             // Prism's output() for a braille-capable screen reader is speak()
             // then braille(), and it fails the whole call when the braille
@@ -408,6 +433,51 @@ impl Speech {
             // interrupts anyway.
             let _ = backend.stop();
         }
+    }
+
+    fn speak_panned(
+        backend: &mut dyn VoiceBackend,
+        player: &mut Option<crate::pan::PannedPlayer>,
+        pan: f64,
+        text: &str,
+        interrupt: bool,
+    ) -> bool {
+        if super::output_suspended() {
+            return true;
+        }
+        if interrupt {
+            if let Some(p) = player.as_ref() {
+                p.stop();
+            }
+            if backend.features().supports_stop {
+                let _ = backend.stop();
+            }
+        }
+        let mut pcm: Vec<f32> = Vec::new();
+        let mut channels = 0u32;
+        let mut sample_rate = 0u32;
+        let res = backend.speak_to_memory(text, &mut |samples, ch, rate| {
+            if channels == 0 {
+                channels = ch;
+                sample_rate = rate;
+            }
+            if ch == channels && rate == sample_rate {
+                pcm.extend_from_slice(samples);
+            }
+        });
+        if let Err(err) = res {
+            log::warn!("Panned speech synthesis failed; falling back to direct output: {err}");
+            return false;
+        }
+        if pcm.is_empty() || channels == 0 || sample_rate == 0 {
+            return false;
+        }
+        let p = player.get_or_insert_with(crate::pan::PannedPlayer::new);
+        if !p.enqueue(&pcm, channels, sample_rate, pan as f32, interrupt) {
+            log::warn!("Panned speech output unavailable; falling back to direct output");
+            return false;
+        }
+        true
     }
 
     fn reapply_config(&mut self) {
@@ -456,6 +526,16 @@ impl SpeechSink for Speech {
         self.event_backend
             .as_ref()
             .is_some_and(|backend| backend.features().supports_set_rate)
+    }
+
+    fn event_supports_pan(&self) -> bool {
+        self.event_backend
+            .as_ref()
+            .is_some_and(|backend| backend.features().supports_speak_to_memory)
+    }
+
+    fn set_event_pan(&mut self, pan: f64) {
+        self.event_pan = crate::pan::normalize_pan(pan);
     }
 
     fn supports_pitch(&self) -> bool {
@@ -655,11 +735,30 @@ impl SpeechSink for Speech {
         }
         let Some(backend) = self.event_backend.as_mut() else {
             if interrupt {
+                if let Some(player) = self.panned_player.as_ref() {
+                    player.stop();
+                }
                 self.stop_main();
             }
             self.say(text, false);
             return;
         };
+        if self.event_pan != 0.0 && backend.features().supports_speak_to_memory {
+            if Self::speak_panned(
+                backend.as_mut(),
+                &mut self.panned_player,
+                self.event_pan,
+                text,
+                interrupt,
+            ) {
+                stream_player_speech(&self.env.stream_transcript, text);
+                return;
+            }
+        } else if interrupt {
+            if let Some(player) = self.panned_player.as_ref() {
+                player.stop();
+            }
+        }
         // Let the backend perform the interruption as part of the new output
         // call. Calling stop() immediately before output(..., interrupt=True)
         // is redundant and could crash inside Prism's Windows SAPI stop path
@@ -775,6 +874,31 @@ impl SpeechSink for Speech {
         if text.is_empty() {
             return false;
         }
+        if feature == PreviewFeature::EventPan {
+            let Some(backend) = self.event_backend.as_mut() else {
+                return false;
+            };
+            if !backend.features().supports_speak_to_memory {
+                return false;
+            }
+            if self.event_pan != 0.0
+                && Self::speak_panned(
+                    backend.as_mut(),
+                    &mut self.panned_player,
+                    self.event_pan,
+                    text,
+                    interrupt,
+                )
+            {
+                return true;
+            }
+            if interrupt {
+                if let Some(player) = self.panned_player.as_ref() {
+                    player.stop();
+                }
+            }
+            return Self::speak_with_backend(backend.as_mut(), text, interrupt);
+        }
         for backend in self.backends_mut() {
             if feature.supported_by(backend.features()) {
                 return Self::speak_with_backend(backend.as_mut(), text, interrupt);
@@ -788,10 +912,16 @@ impl SpeechSink for Speech {
     }
 
     fn stop_event(&mut self) {
+        if let Some(player) = self.panned_player.as_ref() {
+            player.stop();
+        }
         Self::stop_backend(self.event_backend.as_mut());
     }
 
     fn stop(&mut self) {
+        if let Some(player) = self.panned_player.as_ref() {
+            player.stop();
+        }
         Self::stop_backend(self.backend.as_mut());
         Self::stop_backend(self.event_backend.as_mut());
     }
@@ -806,6 +936,16 @@ impl SpeechSink for Speech {
         if self.braille_only && self.supports_braille() {
             // Nothing is spoken; the pacer's estimate paces the display.
             return None;
+        }
+        if self
+            .panned_player
+            .as_ref()
+            .is_some_and(|player| player.is_speaking())
+        {
+            return Some(VoiceReport {
+                speaking: true,
+                age: std::time::Duration::ZERO,
+            });
         }
         let voice = self.event_backend.as_ref().or(self.backend.as_ref())?;
         let speaking = voice.speaking_report()?;
@@ -827,9 +967,18 @@ impl SpeechSink for Speech {
     }
 
     fn shutdown(&mut self) {
+        if let Some(player) = self.panned_player.take() {
+            player.shutdown();
+        }
         self.stop();
-        self.backend = None;
-        self.event_backend = None;
-        self.ctx = None;
+        let leak = self.ctx.as_ref().is_some_and(|ctx| ctx.leak_on_shutdown());
+        let handles = (
+            self.backend.take(),
+            self.event_backend.take(),
+            self.ctx.take(),
+        );
+        if leak {
+            std::mem::forget(handles);
+        }
     }
 }

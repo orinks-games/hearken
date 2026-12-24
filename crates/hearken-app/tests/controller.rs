@@ -324,3 +324,100 @@ fn leaving_the_window_stops_a_held_dpad_and_the_next_press_still_works() {
         "the press after coming back is not taken for a duplicate"
     );
 }
+
+// -- rumble ------------------------------------------------------------------
+
+use hearken_app::controller::fakes::MotorCall;
+use hearken_app::rumble::{Effect, RumbleState};
+
+/// A manager with a pad bound as instance 0, and that pad's motor calls.
+fn with_motors() -> (ControllerManager, Rc<RefCell<Vec<MotorCall>>>) {
+    let mut m = ControllerManager::detached(true);
+    let pad = FakePad::new(0);
+    let motors = Rc::clone(&pad.motors);
+    m.bind_device(Box::new(pad), "test pad");
+    m.set_id_pending(false);
+    (m, motors)
+}
+
+#[test]
+fn a_rumble_reaches_the_pad_and_stops_when_it_ends() {
+    let (mut m, motors) = with_motors();
+    assert_eq!(m.rumble_state(), RumbleState::Still);
+    m.rumble(Effect::thump(1.0));
+    m.tick(0.016);
+    assert_eq!(m.rumble_state(), RumbleState::Running);
+    assert!(matches!(
+        motors.borrow().last(),
+        Some(MotorCall::Run { low, .. }) if *low > 50_000
+    ));
+    for _ in 0..30 {
+        m.tick(0.016);
+    }
+    assert_eq!(motors.borrow().last(), Some(&MotorCall::Stop));
+    assert_eq!(m.rumble_state(), RumbleState::Still);
+}
+
+#[test]
+fn rumble_off_never_drives_the_pad() {
+    let (mut m, motors) = with_motors();
+    m.set_rumble(false);
+    m.rumble(Effect::thump(1.0));
+    m.hold_rumble("engine", 1.0, 1.0);
+    m.tick(0.016);
+    assert!(!motors
+        .borrow()
+        .iter()
+        .any(|c| matches!(c, MotorCall::Run { .. })));
+    assert_eq!(m.rumble_state(), RumbleState::Off);
+}
+
+#[test]
+fn turning_rumble_off_mid_effect_stops_the_motors_at_once() {
+    let (mut m, motors) = with_motors();
+    m.rumble(Effect::sweep_left());
+    m.tick(0.1);
+    m.set_rumble(false);
+    assert_eq!(motors.borrow().last(), Some(&MotorCall::Stop));
+}
+
+#[test]
+fn turning_the_controller_off_turns_rumble_off() {
+    let (mut m, _motors) = with_motors();
+    m.set_enabled(false);
+    assert_eq!(m.rumble_state(), RumbleState::Off);
+    m.set_enabled(true);
+    assert_ne!(m.rumble_state(), RumbleState::Off);
+    assert!(m.rumble_on(), "the rumble setting itself is untouched");
+}
+
+#[test]
+fn losing_focus_or_the_pad_stops_the_rumble() {
+    let (mut m, motors) = with_motors();
+    m.hold_rumble("engine", 0.5, 0.0);
+    m.tick(0.016);
+    m.release_all();
+    assert_eq!(motors.borrow().last(), Some(&MotorCall::Stop));
+    assert!(m.rumble_running().is_empty());
+
+    m.rumble(Effect::celebrate(2000));
+    m.tick(0.1);
+    assert!(m.process_event(&InputEvent::ControllerRemoved { instance_id: 0 }));
+    assert_eq!(motors.borrow().last(), Some(&MotorCall::Stop));
+    assert_eq!(m.rumble_state(), RumbleState::NoPad);
+}
+
+#[test]
+fn every_rumble_is_kept_in_the_changes_even_without_a_pad() {
+    let mut h = Headless::new(TestData::default(), Probe::new("root"));
+    h.frame(0.0);
+    h.clear();
+    h.app.ctx.rumble(Effect::bump(0.5));
+    h.frame(0.016);
+    assert_eq!(h.rumbles(), ["bump"]);
+    h.clear();
+    h.connect_pad();
+    h.app.ctx.rumble(Effect::tap());
+    h.frame(0.016);
+    assert_eq!(h.rumbles(), ["no pad -> still", "tap", "still -> running"]);
+}

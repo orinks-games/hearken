@@ -2,7 +2,8 @@
 
 use crate::ctx::Ctx;
 use crate::game::Game;
-use crate::input::InputEvent;
+use crate::input::{InputEvent, Key};
+use crate::touch::TouchMode;
 
 /// One screen. Only `name` and `help` are required.
 pub trait State<G: Game> {
@@ -41,6 +42,45 @@ pub trait State<G: Game> {
         ctx.queued_speech(|ctx| self.resume(ctx));
     }
     fn handle_input(&mut self, _ctx: &mut Ctx<G>, _event: &InputEvent) {}
+
+    /// What gestures do on this screen. [`TouchMode::Menu`] (the default)
+    /// suits anything read with the menu keys: gestures press those keys,
+    /// so the screen needs no touch code. A screen in play returns
+    /// [`TouchMode::Play`] and reads its actions' gestures through
+    /// `Ctx::action_for`, `Ctx::action_held` and `Ctx::action_released`.
+    fn touch_mode(&self) -> TouchMode {
+        TouchMode::Menu
+    }
+    /// A phone or tablet sent the game to the background, or a call took
+    /// its sound. By default a screen in play gets an Escape press, which
+    /// by convention opens its pause menu; menus do nothing.
+    fn app_paused(&mut self, ctx: &mut Ctx<G>) {
+        if self.touch_mode() == TouchMode::Play {
+            self.handle_input(ctx, &InputEvent::key(Key::Escape));
+        }
+    }
+    /// The game is in front again. Nothing by default; menus read
+    /// themselves out again, since what they said on the way out was lost.
+    fn app_resumed(&mut self, _ctx: &mut Ctx<G>) {}
+
+    /// The keyboard keys this screen puts on free controller inputs, for
+    /// the keys it reads that no game action covers: `(PadChord::plain(
+    /// ControllerButton::RightTrigger), Key::J)`. A player's own choice in
+    /// Settings, Controller keys, outranks these, and an input a game action
+    /// is bound to never presses a key. See [`crate::pad_keys`].
+    fn pad_keys(&self) -> &'static [crate::pad_keys::PadKey] {
+        &[]
+    }
+    /// Whether the screen takes typed text or any key as a whole (a text
+    /// field, a key-binding capture), so engine-wide letter keys such as
+    /// the chat keys stay out of its way.
+    fn takes_text(&self) -> bool {
+        false
+    }
+    fn native_text_field(&self) -> Option<crate::shell::NativeTextField> {
+        None
+    }
+    fn apply_native_text_edit(&mut self, _ctx: &mut Ctx<G>, _text: &str, _cursor: usize) {}
     /// An event from the game's rules, after `Game::observe`.
     fn on_event(&mut self, _ctx: &mut Ctx<G>, _event: &G::Event) {}
     /// Once per frame, top screen only.
@@ -75,7 +115,11 @@ pub trait State<G: Game> {
     /// must remember the press (a second press reading more), takes it here.
     fn help_pressed(&mut self, ctx: &mut Ctx<G>) {
         let help = self.help(ctx);
-        ctx.say(help);
+        if ctx.uses_touch() {
+            ctx.say(crate::touch::touch_wording(&help));
+        } else {
+            ctx.say(help);
+        }
     }
 }
 
@@ -84,6 +128,9 @@ pub trait State<G: Game> {
 /// running on.
 pub enum StackOp<G: Game> {
     Push(Box<dyn State<G>>),
+    /// Push a screen the player passes through on the way to another
+    /// pushed after it: it enters saying nothing.
+    PushQuiet(Box<dyn State<G>>),
     /// Close the top screen; the one revealed announces itself (`resume`).
     Pop,
     /// Close the top screen; the one revealed hears `Reveal`.

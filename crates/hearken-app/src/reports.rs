@@ -21,7 +21,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub use hearken_report::{Invalid, Opened, Report, SendError, Sender, Session};
 
@@ -105,7 +105,7 @@ pub type Opener = Box<dyn Fn(&str) -> bool + Send>;
 /// whether the last run crashed.
 pub struct Reports {
     config: Option<ReportConfig>,
-    session: Option<Session>,
+    session: Option<Arc<Mutex<Session>>>,
     crashed_last_run: bool,
     /// Whether the offer to report the crash is still to be made.
     offer_pending: bool,
@@ -172,6 +172,9 @@ impl Reports {
             log::warn!("the last run did not exit cleanly");
         }
         self.crash_details = session.last_note().map(parse_note).unwrap_or_default();
+        let session = Arc::new(Mutex::new(session));
+        #[cfg(target_os = "ios")]
+        crate::platform::ios::observe_session(Arc::downgrade(&session));
         self.session = Some(session);
         self.logs = logs;
     }
@@ -193,16 +196,37 @@ impl Reports {
         if details == self.noted {
             return;
         }
-        if let Some(session) = self.session.as_mut() {
-            session.note(&note_text(&details));
+        if let Some(session) = self.session.as_ref() {
+            session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .note(&note_text(&details));
         }
         self.noted = details;
+    }
+
+    /// Clears the running mark while the app is in the background, so a
+    /// system termination there is not mistaken for a crash.
+    pub fn pause_session(&mut self) {
+        if let Some(session) = self.session.as_ref() {
+            session.lock().unwrap_or_else(|e| e.into_inner()).pause();
+        }
+    }
+
+    /// Restores the running mark when the app returns to the foreground.
+    pub fn resume_session(&mut self) {
+        if let Some(session) = self.session.as_ref() {
+            session.lock().unwrap_or_else(|e| e.into_inner()).resume();
+        }
     }
 
     /// Records a clean exit. Called once as the game closes.
     pub fn end_session(&mut self) {
         if let Some(session) = self.session.take() {
-            session.end();
+            match Arc::try_unwrap(session) {
+                Ok(mutex) => mutex.into_inner().unwrap_or_else(|e| e.into_inner()).end(),
+                Err(shared) => shared.lock().unwrap_or_else(|e| e.into_inner()).pause(),
+            }
         }
     }
 
@@ -485,5 +509,36 @@ mod tests {
         assert!(quiet.crashed_last_run());
         assert!(!quiet.offers_crash_report());
         quiet.end_session();
+    }
+
+    #[test]
+    fn pausing_a_session_clears_the_marker_and_resuming_restores_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("session.running");
+        let mut reports = Reports::new(ReportConfig::new("G", "1", "https://example.com/r"));
+        reports.adopt_session(Session::begin(&marker), Vec::new());
+        reports.note_details(vec![("Game".to_string(), "Freewheel".to_string())]);
+        reports.pause_session();
+        drop(reports);
+
+        let mut next = Reports::new(ReportConfig::new("G", "1", "https://example.com/r"));
+        next.adopt_session(Session::begin(&marker), Vec::new());
+        assert!(!next.crashed_last_run());
+        assert!(!next.offers_crash_report());
+
+        next.note_details(vec![("Game".to_string(), "Liberty Lights".to_string())]);
+        next.pause_session();
+        next.resume_session();
+        drop(next);
+
+        let mut after_crash = Reports::new(ReportConfig::new("G", "1", "https://example.com/r"));
+        after_crash.adopt_session(Session::begin(&marker), Vec::new());
+        assert!(after_crash.crashed_last_run());
+        assert!(after_crash.offers_crash_report());
+        assert_eq!(
+            after_crash.crash_details(),
+            &[("Game".to_string(), "Liberty Lights".to_string())]
+        );
+        after_crash.end_session();
     }
 }

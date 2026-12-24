@@ -1,0 +1,29 @@
+{
+  "manifest_version": "0.3",
+  "name": "hearken",
+  "display_name": "Hearken",
+  "version": "0.0.0",
+  "description": "Make, test, play and release Hearken games on this computer.",
+  "long_description": "Claude can make a game from a template, change its files, run its tests, play it, open it for you to play and pack a release. Games are built and run on this computer, so Claude can run programs as you. Building a game needs Rust and a few other tools; ask Claude to check this computer.",
+  "author": { "name": "Orinks", "url": "https://orinks.net" },
+  "repository": { "type": "git", "url": "https://github.com/orinks-games/hearken" },
+  "license": "MIT OR Apache-2.0",
+  "server": {
+    "type": "binary",
+    "entry_point": "hearken.exe",
+    "mcp_config": {
+      "command": "${__dirname}/hearken.exe",
+      "args": ["mcp", "${user_config.folder}"]
+    }
+  },
+  "user_config": {
+    "folder": {
+      "type": "directory",
+      "title": "Games folder",
+      "description": "The folder that holds your games. Claude can change the files in it.",
+      "default": "${HOME}/Hearken Games",
+      "required": true
+    }
+  },
+  "compatibility": { "platforms": ["win32"] }
+}

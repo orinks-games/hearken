@@ -497,6 +497,25 @@ impl<G: Game> Ctx<G> {
             })
     }
 
+    /// Whether [`Ctx::speech_busy`] follows the voices' own word: a voice
+    /// has said whether it is speaking within the last second. False for a
+    /// screen reader that cannot report (JAWS, NVDA before 2026.3), where
+    /// `speech_busy` runs on Hearken's estimate of each line alone, and
+    /// false for a moment after a line starts, before the first report
+    /// comes back. A game can use it to decide whether waiting for speech
+    /// is worth it. Like `speech_busy`, the first call starts asking the
+    /// voices.
+    pub fn speech_reports(&mut self) -> bool {
+        self.delivery.watch_voices = true;
+        let now = self.delivery.clock.get();
+        self.delivery.main.voice_reporting(now)
+            || self
+                .delivery
+                .pacer
+                .as_mut()
+                .is_some_and(|pacer| pacer.voice_reporting())
+    }
+
     /// Per frame, once a game has asked `speech_busy`: the voices' own
     /// reports correct the projections, asked only while a projection runs
     /// or has just run out. The sink answers from its last report, so this

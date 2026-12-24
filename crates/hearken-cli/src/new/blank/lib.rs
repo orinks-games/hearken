@@ -1,7 +1,9 @@
 //! Hello Hearken: a blank Hearken game. One screen: Space plays a sound,
 //! F1 says the keys, Escape quits. Grow it from here.
 
-use hearken::{Action, Bus, Chord, ControllerButton, Ctx, InputEvent, Key, PadChord, State};
+use hearken::{
+    Action, Bus, Chord, ControllerButton, Ctx, Gesture, InputEvent, Key, PadChord, State, TouchMode,
+};
 
 /// The help document, compiled in.
 pub const HELP: &str = include_str!("../help.md");
@@ -41,6 +43,10 @@ impl Action for HelloAction {
     fn default_pad(self) -> &'static [PadChord] {
         const { &[PadChord::plain(ControllerButton::A)] }
     }
+    /// On a touch screen.
+    fn default_gestures(self) -> &'static [Gesture] {
+        &[Gesture::DOUBLE_TAP]
+    }
 }
 
 /// The only screen.
@@ -53,9 +59,18 @@ impl State<HelloGame> for Start {
     }
 
     fn enter(&mut self, ctx: &mut Ctx<HelloGame>) {
-        let ping = ctx.control_name(HelloAction::Ping);
-        ctx.say(format!("Hello Hearken. {ping} pings, Escape quits."));
+        let ping = ctx.control_prompt(HelloAction::Ping);
+        let quit = ctx.keys_or_touch(" Escape quits.", "");
+        ctx.say(format!("Hello Hearken. {ping} to ping.{quit}"));
     }
+
+    /// Gestures here are the game's own, not a menu's.
+    fn touch_mode(&self) -> TouchMode {
+        TouchMode::Play
+    }
+
+    /// Escape quits here, and switching apps on a phone must not.
+    fn app_paused(&mut self, _ctx: &mut Ctx<HelloGame>) {}
 
     fn handle_input(&mut self, ctx: &mut Ctx<HelloGame>, event: &InputEvent) {
         if event.is_repeat() {
@@ -75,8 +90,9 @@ impl State<HelloGame> for Start {
 
     fn help(&self, ctx: &Ctx<HelloGame>) -> String {
         format!(
-            "{} plays the ping sound. Escape quits.",
-            ctx.control_name(HelloAction::Ping)
+            "{} to play the ping sound.{}",
+            ctx.control_prompt(HelloAction::Ping),
+            ctx.keys_or_touch(" Escape quits.", "")
         )
     }
 }

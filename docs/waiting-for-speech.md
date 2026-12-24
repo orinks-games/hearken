@@ -28,6 +28,12 @@ between two never reads as quiet). A voice that cannot answer (JAWS, older NVDA)
 estimate as it is. The game loop never waits for the answer. A game that
 never asks makes no extra calls to the screen reader.
 
+`ctx.speech_reports()` says whether that correction is happening: true
+while a voice has reported on itself within the last second. A game that
+would rather not wait on an estimate (a sound that should follow its line,
+say) can ask it: false means the voice cannot report, or its first report
+has not come back yet (about a tenth of a second after a line starts).
+
 ## A clock that waits
 
 `SpeechHold` turns that into game time. Keep one on the screen, and pass

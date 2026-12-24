@@ -102,6 +102,51 @@ pub trait Game: Sized + 'static {
         None
     }
 
+    /// Show a separate receive level in Settings for games which expose
+    /// live voice. Building a dependency with live enabled is not consent.
+    #[cfg(feature = "live")]
+    fn live_voice_chat() -> bool {
+        false
+    }
+
+    /// Chat between the players in a room: the engine's keys (T says a
+    /// line, Shift+T reads the chat back) and whether it speaks incoming
+    /// lines under the player's chat setting. A game whose keys clash
+    /// moves them; one that speaks lines its own way, or has no chat, turns
+    /// parts off. `None` leaves chat to the game entirely.
+    #[cfg(feature = "online")]
+    fn chat() -> Option<crate::chat::ChatConfig> {
+        Some(crate::chat::ChatConfig::default())
+    }
+
+    /// Chat for the screen named `top`: by default [`Game::chat`] for
+    /// every screen. A collection whose games use different keys moves
+    /// them here for the screens of one game.
+    #[cfg(feature = "online")]
+    fn chat_for(_ctx: &crate::ctx::Ctx<Self>, _top: &str) -> Option<crate::chat::ChatConfig> {
+        Self::chat()
+    }
+
+    /// The lobby across the whole game: a pulse that shows the player as
+    /// here, notices of invites, moves and friends wherever they are, the
+    /// notice key, and the Play online screens (`screens::lobby`). `None`
+    /// (the default) keeps all of it off. See [`crate::lobby`].
+    #[cfg(feature = "online")]
+    fn lobby() -> Option<crate::lobby::LobbyConfig<Self>> {
+        None
+    }
+
+    /// Whether this player has the lobby and chat now. A game that opens
+    /// them to some accounts only (testers, say) answers per player; the
+    /// answer may change while the game runs. When it is no, the pulse
+    /// stops, the notice key is the game's, and the Settings rows for
+    /// chat, notices, showing as here and blocked players are left out.
+    /// The game's own [`Game::chat_for`] should answer `None` then too.
+    #[cfg(feature = "online")]
+    fn lobby_open(_ctx: &crate::ctx::Ctx<Self>) -> bool {
+        true
+    }
+
     /// Where the game's updates are published, for a released copy to
     /// update itself: GitHub releases, a manifest URL on any HTTPS host, or
     /// a source of the game's own. `None` (the default) offers no updates.
@@ -143,6 +188,14 @@ pub trait Game: Sized + 'static {
     /// the game's own fallback, read from `ctx.game`. `None` leaves the
     /// status as it was.
     fn presence(_ctx: &Ctx<Self>) -> Option<crate::discord::Presence> {
+        None
+    }
+
+    /// Apple Game Center on iPhone and iPad (`ctx.game_center`): sign-in,
+    /// achievements, leaderboards, and the native dashboard. `None` (the
+    /// default) keeps Game Center off. Needs Hearken's `game-center` feature
+    /// to reach GameKit on iOS.
+    fn game_center() -> Option<crate::game_center::GameCenterConfig> {
         None
     }
 

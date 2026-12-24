@@ -384,13 +384,24 @@ needs them (`Need::Export`), hands over the account's copy to merge
 (`Need::Merge`) together with the base, the last copy this computer and the
 account agreed on (kept sealed in the vault as `sync-<name>-base`), so the
 game can merge three ways, and stops at `NeedsChoice` the first time an
-account meets a computer that already has progress of its own. A file with
+account meets a computer that already has progress of its own. It fetches
+the account's copy first and asks only once that copy opens here, so a
+developer build meeting a release's save is never asked. The answer is kept
+as soon as it is given: Combine remembers the account even if the merge or
+upload does not finish, and Keep apart turns syncing off. A file with
 no progress never goes up to an empty account. When the server no longer
 knows the token, the sync stops with `SyncEvent::SignedOut` for the game to
 tell the player. `hearken::sync::testing::FakeSaves` answers the routes in
 memory for tests.
 
 ## Play between players
+
+For a shared map with movement, nearby players and saved positions, see
+[Shared zones](zones.md). A game can offer both zones and turn-based rooms.
+
+For continuous co-op with shared inventory, server-pushed updates, scoped
+text and voice, see [Live worlds and radio](live.md). The sample game
+uses the same account to sign in to a live world.
 
 A match between players is one run with a seat on each input, ordered by
 the server. Nothing new is trusted: the server replays the match with the
@@ -403,9 +414,9 @@ on `with_rooms()`.
 |------|-------|--------------|
 | `Seat`, `Seated<I>` | `hearken-replay` | A seat (0 to 15) in the top 4 bits of an input code; `Seated::Left` when a seat leaves. |
 | `hearken_play` | the rules module (ABI 2) | Builds a run from a server's turns and plays it: where the match stands, or its outcome. |
-| rooms routes and store | `@hearken/online` | Rooms with invite codes, seats, phases and an ordered event log; turns stamped with the sender's seat. |
+| rooms routes and store | `@hearken/online` | Rooms with invite codes, seats, phases and an ordered event log; turns stamped with the sender's seat. Channels and direct rooms for chat, with history, mutes, blocks and reports. |
 | `hearken-rooms` | `crates/hearken-rooms` | The client: `Rooms` (requests on worker threads, polling), `Match<R>` (the rules stepped in server order). No `Ctx`, so a game with its own screens embeds it. |
-| `ctx.rooms` and screens | `hearken-app`, feature `online` | The Online play menu, the Room screen and the My games list, ready made. |
+| `ctx.rooms` and screens | `hearken-app`, feature `online` | The Online play menu, the Room screen, the My games list and the Players list, ready made, and the chat keys that work from any screen. |
 
 ### How a match works
 
@@ -519,6 +530,149 @@ match. `template/src/online.rs` is the whole of it for Pebbles. A game
 with its own screens (one that does not use `hearken-app`) uses
 `hearken-rooms` directly with its own token.
 
+### Chat
+
+A line of chat is a room event like a turn, kept in the same log and read
+back with it. In `hearken-app` every game with rooms has it without
+writing anything: T opens a one-line field that sends to the room in
+focus (the last room a screen watched: the Room screen, the match
+screen), Enter sends, Escape drops it; Shift+T reads the chat back,
+newest first, one line per press. Lines from other players arrive as
+"Bo: nice move", queued behind what is being said, under the Chat row of
+Settings: every line, a sound for each, or off (reading back still works).
+Three or more at once are told as "3 new chat lines." With no room in
+focus the keys do nothing and belong to the game. The Room screen also
+has Say something, and Mute or report a player: the other players, each
+with Mute, Block and Report. Block and Report ask first; a report also
+mutes the player.
+
+While the lobby's `hold` is true (a timed run) the chat waits too: lines
+that arrive are kept and said once it ends, after any notices, and the
+chat keys do nothing and say nothing. Where that stands is the quiet, an
+explicit state (`Quiet`: open, held) logged as `[quiet] open -> held`; a
+line is `waiting`, `held`, `said` or `counted` (`[chat] line 4: held ->
+said`).
+
+A game whose keys clash moves them, or takes them over:
+
+```rust
+fn chat() -> Option<ChatConfig> {
+    Some(ChatConfig {
+        say: Some(Chord::alt(Key::C)),
+        read: None,
+        list: Some(Chord::plain(Key::F4)),
+        ready: |kind| match kind {
+            "parlor" => vec![ReadyLine { id: "hello", text: "Hello.".into() }],
+            _ => vec![ReadyLine { id: "gg", text: "Good game.".into() }],
+        },
+        guests: |kind| if kind == "parlor" { GuestChat::None } else { GuestChat::Ready },
+        rules: Some("Chat rules: be kind, no personal details."),
+        max_chars: 120,
+        ..Default::default()
+    })
+}
+```
+
+`list` opens the chat list (`screens::ChatListScreen`): the room in
+focus, else the lobby's channel. It is Say something, the lines newest
+first (Enter on one opens its speaker: mute, block, or report that line,
+sent with the lines around it), and Players at a table. `ready` gives a
+kind's ready lines, matching the server kind's `quick`: Up and Down in
+an empty field choose one, and each player hears it in their own game's
+words. `guests` says what a guest may send (`All`, `Ready`, `None`),
+matching `guest_chat`. `rules` is agreed to once per account, before the
+first typed line. A game that needs different keys on different screens
+overrides `Game::chat_for(ctx, top)`; it defaults to `chat()`.
+`screens::MutesScreen`, in Settings, Online as Blocked and muted
+players, lists them and lets one back.
+
+`say: None` or `read: None` leaves that key to the game, which calls
+`ctx.open_chat()` and `ctx.read_chat_back()` itself; `spoken: false`
+leaves speaking lines to the game, which reads the `Chat` events in
+`take_room_notices` (`Event::chat_line` gives the spoken form). `None`
+from `chat()` turns the engine's part off altogether.
+
+Beyond a match, a kind with `seats` but no `rules` is a channel: a room
+that is `open` as soon as it is made, where members come and go and only
+chat is posted. `rooms.channel(kind, name)` joins the channel of that
+name, made the first time anyone asks for it, and a channel first watched
+reads its last 20 lines rather than its whole log; a named channel never
+closes, and keeps its lines for the kind's `history` (a week by default).
+`rooms.direct(kind, handle)` finds or makes the two-member room with
+another player, for a kind with `seats: {min: 2, max: 2}`; it is on both
+players' lists, and closes when either leaves. Players are known to each
+other by `handle`, a short stable id on every member and chat event, never
+the account id. A host whose account ids appear anywhere public passes the
+service a secret `handleKey`, so a handle cannot be worked out from an id;
+set it once, since changing it changes every handle and the mutes kept by
+them. `rooms.set_mute(handle, MuteMode::Mute)` leaves that
+player's lines out of what this player reads, in every room, without
+telling them; `Block` does that both ways and keeps the two out of each
+other's direct rooms and Play-with-anyone games, hides each from the
+other in every list and channel, and ends the blocker's friendship and
+invites with them; `rooms.report_line(id, handle, seq, note)` hands that
+player's recent lines in the room, and the lines around `seq`, to the
+server's `report` hook, and `rooms.report_player(handle, note)` reports a
+name met outside a room. A line may carry a `tag` (`say_tagged`), a short line about
+the sender spoken with their name ("Ada, Lake Road: ..."), for a game that
+wants a place or a role on each line.
+
+### The lobby
+
+Beyond one room, a game can show who is online, let players invite each
+other to a match, keep a list of friends, and tell the player what
+happened wherever they are. The client sends a pulse once a minute (every
+10 s while a lobby screen is open): where the player is, and who may see
+them. The answer lists who is here, the player's friends, invites, their
+own matches waiting or in play, and open tables, and the client turns
+what changed since the last pulse into `LobbyNotice`s: `Arrived` (the
+first pulse: "2 games wait on you. 4 players here."), `Invited`,
+`Answered`, `SatDown`, `YourMove`, `FriendHere` and `OpenTable`, plus
+`ChannelLine` (a new line in a channel the game named) and `Standing`
+(the host's line about the player's chat, always said).
+
+A game opts in with `Game::lobby`:
+
+```rust
+fn lobby() -> Option<LobbyConfig<Self>> {
+    Some(
+        LobbyConfig::new(|ctx| vec![pebbles::room_kind()])
+            .key(Chord::plain(Key::F3))
+            .whereabouts(|ctx, top| Whereabouts::here())
+            .hold(|ctx, top| top == "my_game_run"),
+    )
+}
+```
+
+The engine then keeps the pulse going while the player is online, speaks
+each notice once with a cue behind what is being said, and lets the key
+reach the newest (Go there, Later, No). `hold` keeps notices back while
+it is true, so nothing talks over a timed run; they are said once it is
+false. A notice is an explicit state (`NoticeState`: waiting, held, said,
+kept, done), logged as `[notice] 3 invited: waiting -> said`. Moves and
+seats at the table the player is at are never notices. `go` takes the
+player to a match when they need to leave where they are first. The
+screens are in `screens::lobby`: `PlayOnlineScreen` (Who's here,
+Invites, Friends, Notices, then each kind's Online play menu), the player
+lists, one player (Invite, Add or Remove friend, Mute or Unmute, Block,
+Report), invites and notices. `.channel(Channel { kind, name, label })`
+gives the game a channel: a row first in Play online ("Parlor, new
+lines, 3 here") that opens its chat list, and away from it one notice
+("Bo spoke in the Parlor.") at most every 15 minutes. Settings, Online gains Online notices
+(all, friends and my games, off) and Show me as here (everyone, friends
+only, nobody); the first time a player is listed they hear so once.
+
+Presence is kept in the server's memory, never stored: a player is away
+once no pulse has come for 2 minutes, and a pulse with `state: "away"`
+(sent on quitting) drops them at once. Friends are one-sided: adding
+someone does not ask or tell them, and "friends only" shows the player to
+the players they added. Guests are listed like accounts. An invite lapses
+after three days unanswered; the sender hears the answer once. Mutes and
+blocks apply: a muted player's invites do not reach the player, and a
+blocked pair never sees each other. An invite to a player who blocked the
+sender is answered as sent and never reaches them, so a block cannot be
+found out by inviting.
+
 ### The rooms protocol
 
 Relative to the game's base URL, with the bearer token on every request.
@@ -528,24 +682,48 @@ ids are not sent).
 | Route | What it does |
 |-------|--------------|
 | `POST rooms?kind=K` `{context?, open?}` | A new room with an invite code; the player takes seat 0 as host. `open` lists it for `find`. |
-| `POST rooms/join` `{code}` | The next seat in that room. `404 unknown-code`, `409 full`, `409 started`. The last seat starts the match. |
-| `POST rooms/find?kind=K` | Joins the oldest open room of that kind with a free seat, or makes one. |
+| `POST rooms/join` `{code}` | The next seat in that room. `404 unknown-code` (also when someone there blocked the player), `403 blocked-at-table` (the player blocked someone there), `409 full`, `409 started`. The last seat starts the match. |
+| `POST rooms/find?kind=K` | Joins the oldest open room of that kind with a free seat, or makes one. Never seats two players who have blocked each other. |
+| `POST rooms/find?kind=K&name=N` | Joins the channel of that kind called `N`, made the first time anyone asks. `422 not-a-channel` for a kind with rules. |
+| `POST rooms/direct?kind=K` `{handle}` | The two-member room of that kind with the player whose handle this is, found or made (they are seated too). `404 unknown-player`, `403 blocked`, `422 not-direct` for a kind that is not two seats without rules. |
 | `GET rooms` | The player's rooms, newest first, each with `unread`: events since the player last read it. |
-| `GET rooms/<id>?after=<seq>` | The room, the events after `seq` (`more` when there are over 200), and presence. The client's poll; it marks the room read. |
+| `GET rooms/<id>?after=<seq>` | The room, the events after `seq` (`more` when there are over 500), presence, and `read_to`, the last seq the page covered. The client's poll; it marks the room read. |
+| `GET rooms/<id>?last=N` | The room and its last `N` events the reader hears (at most 100), oldest first, with `first_seq`, the earliest seq looked at; `&before=<seq>` pages back from there, and `more` says whether there is more to page. `&only=chat` counts and returns chat lines alone. For a channel's history. |
 | `POST rooms/<id>/start` | The host starts with at least `seats.min` filled. `403 not-the-host`, `422 not-enough-players`. |
-| `POST rooms/<id>/events` | One event: `turn {inputs:[[code,value],...]}`, `chat {text}`, `leave`, or `finish`. Answers `{seq}`. `leave` frees a waiting seat, forfeits a match in play, and drops a room that is over from the player's list. |
+| `POST rooms/<id>/events` | One event: `turn {inputs:[[code,value],...]}`, `chat {text, tag?}` or `chat {quick}` (one of the kind's ready lines), `leave`, or `finish`. Answers `{seq}`. `leave` frees a waiting seat, forfeits a match in play, leaves a channel, closes a direct room, and drops a room that is over from the player's list. |
+| `POST rooms/<id>/report` `{handle, seq?, note?}` | Hands that member's last 20 lines in the room, the line `seq` and up to 10 lines either side from anyone, with the note, to the service's `report` hook, and mutes the player (unless already blocked). 5 an hour. Answers `{lines, marked, muted}`. |
+| `POST rooms/report` `{handle, note?}` | Reports a player met outside a room: the name and note, no lines. Mutes them too. |
+| `POST rooms/pulse` `{state, game?, place?, show, heard?}` | The lobby's pulse. `state` is `here`, `playing`, `table` or `away`; `show` is `everyone`, `friends` or `nobody`; `heard` lists invite ids the player has had; `channels` lists up to 4 `{kind, name}` to report on. Answers `{you, state, here, friends, invites, rooms, open, channels, standing, every}`: players `{handle, name, guest, state, game, place, friend, muted}`, channels `{kind, name, here, last:{seq, name, handle, at}}`, `standing` from the service's `standing` hook (`{chat, until, message}`), invites `{id, kind, from, to, state, at, changed_at, mine, room}`, the player's matches as `GET rooms` gives them, open tables `{room, kind, code, host, since}`, and `every`, the seconds to the next pulse. |
+| `POST rooms/invites` `{kind, handle}` | Invites that player to a match of that kind. `404 unknown-player`, `422 too-many` (20 waiting at once), 30 an hour. Across a block it answers as sent and is never delivered. |
+| `POST rooms/invites/<id>` `{answer}` | `accept` (the invited player: makes the match with both seated and starts it, answering `{room}`), `decline`, or `withdraw` (the sender). `409 invite-over`, `403 not-yours`. |
+| `POST rooms/friends` `{handle, friend}` | Adds or removes a friend. The other player is not told. |
+| `GET rooms/mutes` | Who the player has muted or blocked: `{mutes:[{handle, mode, name}]}`. |
+| `POST rooms/mutes` `{handle, mode}` | `mode` is `mute`, `block` or `none`. The other player is not told. A block closes any direct room between the two, removes the friend, and withdraws the blocker's invites to them; a line posted to a direct room across a block is `403 blocked`. |
 
-A room is `{id, kind, code, phase, open, seats:{min,max}, host, members,
-you, seed, context, seq, snapshot, result, updated_at, turn_started_at}`;
-`seed` is a decimal string once playing, `you` the reader's seat, `members`
-`{seat, name, guest, here, left}` with `here` true for a member who polled
-in the last 30 s. Events are `{seq, type, at, ...}`: `join` and `leave`
-(`seat`, `name`), `start` (`seed`, `context`, `build`), `turn` (`seat`,
+A room is `{id, kind, code, name, direct, phase, open, seats:{min,max},
+host, members, you, seed, context, seq, snapshot, result, updated_at,
+turn_started_at}`; `seed` is a decimal string once playing, `you` the
+reader's seat, `members` `{seat, name, handle, guest, here, left}` with
+`here` true for a member who polled in the last 30 s. Phases are
+`waiting`, `playing`, `finished`, `closed`, `abandoned`, and `open` for a
+channel. Events are `{seq, type, at, ...}`: `join` and `leave` (`seat`,
+`name`, `handle`), `start` (`seed`, `context`, `build`), `turn` (`seat`,
 `inputs`), `left` (`seat`, `reason`: `left` or `turn-limit`), `chat`
-(`seat`, `name`, `text`). Chat lines are at most 200 characters, cleaned
-of control and invisible characters before they are stored, 10 a minute
-per player; a room takes 60 events a minute per player, and a player holds
-at most 20 rooms that are not over.
+(`seat`, `name`, `handle`, `text`, `tag?`, `quick?`). Chat lines are at
+most 200 characters (less with the kind's `chat_limit.max_chars`) and tags 64, cleaned of control and invisible characters
+before they are stored, 10 a minute per player unless the kind says
+otherwise (`chat_limit`); a line that comes too soon is `429 too-fast`,
+and one the screen turns away is `422 screened` with a line for the
+player, or the screen's own code. A guest's typed line in a kind with
+`guest_chat: "quick"` is `403 guests-quick`. A reader's own mutes and
+blocks, and anyone who has blocked them, are left out of the events they
+read, and out of a channel's members, joins and leaves. A
+channel member not seen for 15 minutes (`channelAwayMs`) gives up the
+seat, logged as a `leave` with `reason: "away"`; the next read is `403
+not-a-member`, and the game joins again. A named channel never closes,
+whatever its kind's `idle_limit`. A room
+takes 60 events a minute per player, and a player holds at most 20 rooms
+that are not over.
 
 ### The play request
 
@@ -584,12 +762,35 @@ pebbles: {
 play from, whatever the creator sent. `accept` runs once, after the rules
 finish, with `verified` from the full replay (`run_id`, `build`, `ticks`,
 `outcome`) and `players` as `{seat, id, name, guest, left}`. `turn_limit`
-needs `progress`, since the server must know whose move it is. The service
-takes a `rooms` store (`memoryRooms()` for one process; a real one mirrors
-its guarantees, above all that `append` gives one `seq` per event with no
-gaps) and an optional `screen({text, player, room})` that may refuse a chat
-line with a `Refusal`. `server/examples/handlers.js` has the Pebbles kind,
-and the dev server offers it with `memoryRooms()`.
+needs `progress`, since the server must know whose move it is.
+
+A channel is a kind with `seats` and no `rules`:
+
+```js
+lobby: {
+  seats: { min: 1, max: 200 },         // up to 500 in a channel
+  history: 7 * 86_400,                 // seconds a line is kept; 0 keeps none
+  chat_limit: { per_minute: 20, gap: 3 }, // and at least 3 s between a player's lines
+  idle_limit: 0,                       // a named channel stays open; 0 is never
+  quick: { hello: "Hello." },          // ready lines: id and the line a server keeps
+  guest_chat: "none",                  // "all", "quick" (ready lines only) or "none"
+},
+dm: { seats: { min: 2, max: 2 }, history: 7 * 86_400 },
+```
+
+The service takes a `rooms` store (`memoryRooms()` for one process; a
+real one mirrors its guarantees, above all that `append` gives one `seq`
+per event with no gaps, and that `prune` keeps the numbering), an
+optional `screen({text, tag, quick, player, room})` that may refuse a chat line
+(`false` or a line for the player answers `422 screened`; `{code,
+message}` answers with the game's own code, `muted` say), and an optional
+`report({reporter, about, room, lines, context, marked, note, at})` that
+takes a player's report of another with that player's last lines in the
+room and the lines around the one marked, and an optional
+`standing(player)` answering `{chat, until, message}` for a host that
+keeps warnings and chat bans (`message` is heard once; the host clears it).
+`server/examples/handlers.js` has the Pebbles kind, a `lobby` and a `dm`,
+and the dev server offers them with `memoryRooms()`.
 
 ## Writing a server
 

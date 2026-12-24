@@ -19,8 +19,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::held_keys::HeldKeys;
 use crate::input::{ControllerButton, Key, Mods};
+use crate::touch::Gesture;
 
-mod names;
+pub(crate) mod names;
 
 pub use names::{key_saved_name, key_spoken_name, pad_button_short_name, parse_key_name};
 
@@ -42,6 +43,16 @@ pub trait Action: Copy + Eq + Hash + Debug + 'static {
     fn default_pad(self) -> &'static [PadChord] {
         &[]
     }
+    /// The touch gestures that trigger it. Empty (the default): not on the
+    /// touch screen. Keep the set small: the action used most gets the
+    /// simplest gesture, a double tap or a one-finger flick. A swipe and
+    /// hold (`Gesture::hold`) is a control that is held, as a held key is;
+    /// an action with a flick and no hold in that direction gets the flick
+    /// again and again while the swipe is held. The two-finger tap stops
+    /// speech and cannot be bound.
+    fn default_gestures(self) -> &'static [Gesture] {
+        &[]
+    }
     /// A key the game keeps for itself, with the reason the rebinding
     /// screen gives. Asked before the engine's own list, so a game can word
     /// the engine's keys its own way ("Escape is the pause menu").
@@ -50,6 +61,10 @@ pub trait Action: Copy + Eq + Hash + Debug + 'static {
     }
     /// A pad button the game keeps for itself, likewise.
     fn reserved_pad(_chord: &PadChord) -> Option<&'static str> {
+        None
+    }
+    /// A touch gesture the game keeps for itself, likewise.
+    fn reserved_gesture(_gesture: Gesture) -> Option<&'static str> {
         None
     }
     /// Whether the engine's own reserved keys and buttons
@@ -79,6 +94,17 @@ pub fn pad_reason<A: Action>(chord: &PadChord) -> Option<&'static str> {
     A::reserved_pad(chord).or_else(|| {
         if A::keeps_engine_reserved() {
             reserved_pad_reason(chord)
+        } else {
+            None
+        }
+    })
+}
+
+/// Why a touch gesture cannot be chosen for a game's action, likewise.
+pub fn gesture_reason<A: Action>(gesture: Gesture) -> Option<&'static str> {
+    A::reserved_gesture(gesture).or_else(|| {
+        if A::keeps_engine_reserved() {
+            reserved_gesture_reason(gesture)
         } else {
             None
         }
@@ -266,6 +292,17 @@ pub fn reserved_pad_reason(chord: &PadChord) -> Option<&'static str> {
     }
 }
 
+/// Why the engine will not let a touch gesture be chosen, as the rebinding
+/// screen says it.
+pub fn reserved_gesture_reason(gesture: Gesture) -> Option<&'static str> {
+    match gesture {
+        Gesture::TWO_FINGER_TAP => Some("a two-finger tap stops speech"),
+        Gesture::TWO_FINGER_FLICK_DOWN => Some("a two-finger flick down pauses and goes back"),
+        Gesture::TWO_FINGER_FLICK_UP => Some("a two-finger flick up reads help"),
+        _ => None,
+    }
+}
+
 /// What asking for a new binding did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Rebind<A> {
@@ -278,13 +315,15 @@ pub enum Rebind<A> {
 }
 
 /// The player's changes as `settings.json` keeps them: action id to chord
-/// (`"jump": "alt+j"`), keys and pad buttons apart. Only moved controls
-/// appear.
+/// (`"jump": "alt+j"`), keys, pad buttons and touch gestures apart. Only
+/// moved controls appear.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(default)]
 pub struct SavedBindings {
     pub keys: BTreeMap<String, String>,
     pub pad: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub touch: BTreeMap<String, String>,
 }
 
 /// The live table: the defaults plus what the player moved.
@@ -292,6 +331,7 @@ pub struct SavedBindings {
 pub struct KeyBindings<A: Action> {
     keys: HashMap<A, Chord>,
     pad: HashMap<A, PadChord>,
+    touch: HashMap<A, Gesture>,
 }
 
 impl<A: Action> Default for KeyBindings<A> {
@@ -299,6 +339,7 @@ impl<A: Action> Default for KeyBindings<A> {
         KeyBindings {
             keys: HashMap::new(),
             pad: HashMap::new(),
+            touch: HashMap::new(),
         }
     }
 }
@@ -326,6 +367,15 @@ impl<A: Action> KeyBindings<A> {
                 }
             }
         }
+        for (id, value) in &saved.touch {
+            if let (Some(action), Some(gesture)) = (from_id::<A>(id), Gesture::parse(value)) {
+                let reserved = gesture_reason::<A>(gesture).is_some();
+                let valid = !needs_hold(action) || gesture.is_hold();
+                if !action.default_gestures().is_empty() && !reserved && valid {
+                    out.touch.insert(action, gesture);
+                }
+            }
+        }
         out
     }
 
@@ -338,6 +388,10 @@ impl<A: Action> KeyBindings<A> {
         saved.pad = A::all()
             .iter()
             .filter_map(|action| Some((action.id().to_string(), self.pad.get(action)?.saved())))
+            .collect();
+        saved.touch = A::all()
+            .iter()
+            .filter_map(|action| Some((action.id().to_string(), self.touch.get(action)?.id())))
             .collect();
     }
 
@@ -358,6 +412,7 @@ impl<A: Action> KeyBindings<A> {
                 .into_iter()
                 .filter(|(action, _)| !action.default_pad().is_empty())
                 .collect(),
+            touch: HashMap::new(),
         }
     }
 
@@ -375,6 +430,13 @@ impl<A: Action> KeyBindings<A> {
             .filter_map(|action| Some((*action, *self.pad.get(action)?)))
     }
 
+    /// The controls moved off their default touch gestures, likewise.
+    pub fn moved_gestures(&self) -> impl Iterator<Item = (A, Gesture)> + '_ {
+        A::all()
+            .iter()
+            .filter_map(|action| Some((*action, *self.touch.get(action)?)))
+    }
+
     /// The key the player moved `action` onto, if they moved it.
     pub fn key_override(&self, action: A) -> Option<Chord> {
         self.keys.get(&action).copied()
@@ -385,15 +447,21 @@ impl<A: Action> KeyBindings<A> {
         self.pad.get(&action).copied()
     }
 
-    /// True when nothing has been moved from its default.
-    pub fn is_default(&self) -> bool {
-        self.keys.is_empty() && self.pad.is_empty()
+    /// The touch gesture the player moved `action` onto, if they moved it.
+    pub fn gesture_override(&self, action: A) -> Option<Gesture> {
+        self.touch.get(&action).copied()
     }
 
-    /// Every control back on its defaults, keys and pad alike.
+    /// True when nothing has been moved from its default.
+    pub fn is_default(&self) -> bool {
+        self.keys.is_empty() && self.pad.is_empty() && self.touch.is_empty()
+    }
+
+    /// Every control back on its defaults: keys, pad and touch alike.
     pub fn reset(&mut self) {
         self.keys.clear();
         self.pad.clear();
+        self.touch.clear();
     }
 
     pub fn reset_keys(&mut self) {
@@ -402,6 +470,10 @@ impl<A: Action> KeyBindings<A> {
 
     pub fn reset_pad(&mut self) {
         self.pad.clear();
+    }
+
+    pub fn reset_gestures(&mut self) {
+        self.touch.clear();
     }
 
     // -- keyboard ----------------------------------------------------------------
@@ -510,6 +582,73 @@ impl<A: Action> KeyBindings<A> {
             .find(|action| self.pad_chords(*action).contains(&chord))
     }
 
+    // -- touch -------------------------------------------------------------------
+
+    /// The gestures that trigger `action` today. Same rule as
+    /// [`Self::chords`]: a player's binding outranks a default.
+    pub fn gestures(&self, action: A) -> Vec<Gesture> {
+        match self.touch.get(&action) {
+            Some(gesture) => vec![*gesture],
+            None => action
+                .default_gestures()
+                .iter()
+                .copied()
+                .filter(|gesture| !self.touch.values().any(|moved| moved == gesture))
+                .collect(),
+        }
+    }
+
+    fn exact_gesture_action(&self, gesture: Gesture) -> Option<A> {
+        A::all()
+            .iter()
+            .copied()
+            .find(|action| self.gestures(*action).contains(&gesture))
+    }
+
+    /// The action a gesture means: the first in `Action::all` that has it.
+    /// A swipe and hold no action has means its flick's action.
+    pub fn gesture_action_for(&self, gesture: Gesture) -> Option<A> {
+        if gesture == Gesture::TWO_FINGER_TAP {
+            return None;
+        }
+        self.exact_gesture_action(gesture).or_else(|| {
+            gesture
+                .as_flick()
+                .and_then(|f| self.exact_gesture_action(f))
+        })
+    }
+
+    /// The control's gesture for a list of controls, first gesture only:
+    /// "double tap". The action's label when it has none.
+    pub fn gesture_spoken(&self, action: A) -> String {
+        self.gestures(action)
+            .first()
+            .map(|gesture| gesture.spoken())
+            .unwrap_or_else(|| action.label().to_string())
+    }
+
+    /// Move `action` to `gesture`.
+    pub fn set_gesture(&mut self, action: A, gesture: Gesture) -> Rebind<A> {
+        if let Some(reason) = gesture_reason::<A>(gesture) {
+            return Rebind::Reserved(reason);
+        }
+        if needs_hold(action) && !gesture.is_hold() {
+            return Rebind::Reserved("this control needs a hold gesture");
+        }
+        if self.gestures(action).contains(&gesture) {
+            return Rebind::Unchanged;
+        }
+        if let Some(other) = self.exact_gesture_action(gesture) {
+            return Rebind::Taken(other);
+        }
+        if action.default_gestures() == [gesture] {
+            self.touch.remove(&action);
+        } else {
+            self.touch.insert(action, gesture);
+        }
+        Rebind::Done
+    }
+
     pub fn set_pad_chord(&mut self, action: A, chord: PadChord) -> Rebind<A> {
         if let Some(reason) = pad_reason::<A>(&chord) {
             return Rebind::Reserved(reason);
@@ -531,4 +670,9 @@ impl<A: Action> KeyBindings<A> {
 
 fn from_id<A: Action>(id: &str) -> Option<A> {
     A::all().iter().copied().find(|action| action.id() == id)
+}
+
+fn needs_hold<A: Action>(action: A) -> bool {
+    let defaults = action.default_gestures();
+    !defaults.is_empty() && defaults.iter().all(|gesture| gesture.is_hold())
 }

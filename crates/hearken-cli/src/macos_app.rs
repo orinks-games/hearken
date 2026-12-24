@@ -243,6 +243,7 @@ mod tests {
             default_features: Vec::new(),
             portable: true,
             pack: true,
+            pack_by_folder: false,
             seal: false,
             seal_id: None,
             update: false,
@@ -252,6 +253,8 @@ mod tests {
             app_name: "Wicket's".into(),
             bundle_id: "net.example.wickets".into(),
             icon: None,
+            ios: crate::project::Ios::default(),
+            prepare: Vec::new(),
         }
     }
 

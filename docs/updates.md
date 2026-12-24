@@ -157,7 +157,7 @@ usual build. One archive serves both kinds because they differ only in
 keeps each copy the kind it is, whichever kind of archive it installs (see
 [Portable and installed copies](#portable-and-installed-copies)). With
 `update = true`, `hearken release` builds a release of either kind only for
-a game whose Hearken does this, and says to run `cargo update -p hearken`
+a game whose Hearken does this, and says to run `hearken update`
 when it is older. The usual build is checked too: every copy applies its
 next update with the updater the last one shipped, so one later release
 with an older updater would turn copies of the other kind into the usual
@@ -211,7 +211,8 @@ The update key is the game's own and stays the same for good: every copy a
 player has trusts only manifests signed with it.
 
 - The secret is in the developer's config folder,
-  `hearken/update-keys/<package>.key`, made by the first `hearken release`.
+  `hearken/update-keys/<package>.key` (on Windows, `.hearken` in the home
+  folder), made by the first `hearken release`.
   **Back it up.** If it is lost, players' copies accept no later update,
   and they must download one by hand.
 - On CI, store its 64 hex digits (`hearken update-key --print` shows them)
