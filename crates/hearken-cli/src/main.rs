@@ -13,11 +13,13 @@
 //! by a folder on this computer; nothing about any game is built in. Inside
 //! a game's own workspace the name can be left out.
 
+mod ai_apps;
 mod doctor;
 mod ios;
 mod ios_signing;
 mod macos_app;
 mod macos_sign;
+mod mcp;
 mod new;
 mod prepare;
 mod project;
@@ -42,8 +44,9 @@ const USAGE: &str = "Usage: hearken new <name> [--template=menu|blank|multiplaye
        hearken update-key [game] [--print]
        hearken update [game]
        hearken doctor
+       hearken mcp [folder] [--add]
 
-new        makes a game in a new folder called <name> (lowercase, hyphens):
+new      makes a game in a new folder called <name> (lowercase, hyphens):
            menu (the default) has a title menu, settings, help and a
            practice room. Blank is one screen. Multiplayer turns on the
            shared world, radio, chat, friends and invitations. See
@@ -81,6 +84,10 @@ update     moves the game to the latest Hearken: every Hearken pin in its
            is behind but never moves the pin itself.
 doctor     checks that this computer has what building a game from source
            needs, and says how to get what is missing.
+mcp        lets an AI app make, test, play and release games in a folder
+           (Hearken Games in your home folder unless named). The app starts
+           this itself; --add adds it to the AI apps on this computer. See
+           the README.
 
 play and release build for this computer only: Windows on Windows, macOS
 on a Mac, Linux on Linux. --windows, --macos or --linux may name it, and
@@ -269,6 +276,9 @@ fn main() -> ExitCode {
             project_for(game).and_then(|project| update::run(&project.dir))
         }
         (Some("doctor"), 0, _) if flags.is_empty() => doctor::run(),
+        // The folder need not exist yet, and is no game itself.
+        (Some("mcp"), 0 | 1, _) if flags.is_empty() => mcp::run(names.first().copied()),
+        (Some("mcp"), 0 | 1, _) if flags[..] == ["--add"] => ai_apps::add(names.first().copied()),
         // A new game's name is neither a folder nor a repository yet.
         (Some("new"), 1, _) => new::run(names[0], &flags),
         (Some("--version" | "-V"), 0, _) => {
@@ -286,7 +296,20 @@ fn main() -> ExitCode {
     }
 }
 
+/// `hearken play <folder> --playtest`: a debug build with the agent server,
+/// for `hearken mcp` to start itself.
+fn build_playtest(dir: &Path) -> Result<(), String> {
+    let project = Project::load(dir, None)?;
+    project.prepare("play", Platform::host().name())?;
+    let exe = project.build_playtest()?;
+    println!("{}{}", mcp::PLAYTEST_BUILT, exe.display());
+    Ok(())
+}
+
 fn play(game: Option<Game>, flags: &[&str]) -> Result<(), String> {
+    if let (Some(Game::Folder(dir)), ["--playtest"]) = (&game, flags) {
+        return build_playtest(dir);
+    }
     let from_source = match flags {
         [] => {
             !matches!(game, Some(Game::Repo(_))) || run_ok(Command::new("cargo").arg("--version"))

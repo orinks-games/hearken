@@ -419,9 +419,35 @@ impl Project {
 
     /// Builds the game with `env` set for Cargo.
     pub fn build_with(&self, dev: bool, env: &[(&str, &str)]) -> Result<(), String> {
+        self.cargo(&self.build_args(dev), env)
+    }
+
+    /// Builds the debug program with the agent server in, whatever features
+    /// the game names, and says where it is.
+    pub fn build_playtest(&self) -> Result<PathBuf, String> {
+        let feature = format!("hearken/{AGENT_SERVER}");
+        let args = [
+            "build",
+            "-p",
+            &self.package,
+            "--bin",
+            &self.bin,
+            "--features",
+            &feature,
+        ]
+        .map(String::from);
+        self.cargo(&args, &[])?;
+        Ok(self.target_dir.join("debug").join(format!(
+            "{}{}",
+            self.bin,
+            std::env::consts::EXE_SUFFIX
+        )))
+    }
+
+    fn cargo(&self, args: &[String], env: &[(&str, &str)]) -> Result<(), String> {
         println!("Building {}...", self.package);
         let built = Command::new("cargo")
-            .args(self.build_args(dev))
+            .args(args)
             .envs(crate::doctor::build_env())
             .envs(env.iter().copied())
             .current_dir(&self.dir)

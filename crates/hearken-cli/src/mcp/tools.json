@@ -1,0 +1,183 @@
+[
+  {
+    "name": "list_games",
+    "description": "The games in the games folder.",
+    "annotations": { "readOnlyHint": true },
+    "inputSchema": { "type": "object", "properties": {} }
+  },
+  {
+    "name": "docs",
+    "description": "Hearken's own documentation. Read readme before writing game code. With no page, lists the pages.",
+    "annotations": { "readOnlyHint": true },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "page": { "type": "string" },
+        "offset": { "type": "integer", "minimum": 1, "description": "First line, from 1." },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Lines, default 400." }
+      }
+    }
+  },
+  {
+    "name": "new_game",
+    "description": "Make a new game from a template: menu (title menu, settings, help, practice room), blank (one screen) or multiplayer (the menu game with shared world, radio, chat, friends and invitations).",
+    "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "Lowercase letters, digits and hyphens, like cave-run. Also the folder's name." },
+        "template": { "type": "string", "enum": ["menu", "blank", "multiplayer"] },
+        "title": { "type": "string", "description": "What players see and hear. Default: made from the name." }
+      },
+      "required": ["name"]
+    }
+  },
+  {
+    "name": "list_files",
+    "description": "A game's files, or those under one of its folders. Leaves out .git and target.",
+    "annotations": { "readOnlyHint": true },
+    "inputSchema": {
+      "type": "object",
+      "properties": { "game": { "type": "string" }, "path": { "type": "string" } },
+      "required": ["game"]
+    }
+  },
+  {
+    "name": "read_file",
+    "description": "Read one of a game's text files.",
+    "annotations": { "readOnlyHint": true },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "game": { "type": "string" },
+        "path": { "type": "string", "description": "Relative to the game's folder." },
+        "offset": { "type": "integer", "minimum": 1, "description": "First line, from 1." },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Lines, default 400." }
+      },
+      "required": ["game", "path"]
+    }
+  },
+  {
+    "name": "write_file",
+    "description": "Create a text file in a game, or replace all of one. To change part of a file, use edit_file.",
+    "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": false },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "game": { "type": "string" },
+        "path": { "type": "string", "description": "Relative to the game's folder." },
+        "content": { "type": "string" }
+      },
+      "required": ["game", "path", "content"]
+    }
+  },
+  {
+    "name": "edit_file",
+    "description": "Replace one piece of text in a game's file. old_text must be in the file exactly once.",
+    "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": false },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "game": { "type": "string" },
+        "path": { "type": "string" },
+        "old_text": { "type": "string" },
+        "new_text": { "type": "string" }
+      },
+      "required": ["game", "path", "old_text", "new_text"]
+    }
+  },
+  {
+    "name": "test_game",
+    "description": "Run a game's tests (cargo test). filter: only tests whose name contains it. A long run replies with a job number for job_status.",
+    "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
+    "inputSchema": {
+      "type": "object",
+      "properties": { "game": { "type": "string" }, "filter": { "type": "string" } },
+      "required": ["game"]
+    }
+  },
+  {
+    "name": "play_game",
+    "description": "Build a game and open it on this computer for the person to play. To play it yourself, use playtest_start.",
+    "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
+    "inputSchema": {
+      "type": "object",
+      "properties": { "game": { "type": "string" } },
+      "required": ["game"]
+    }
+  },
+  {
+    "name": "release_game",
+    "description": "Build and pack a game for players, into its dist folder, for the kind of computer this is. Uploads nothing.",
+    "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "game": { "type": "string" },
+        "channel": { "type": "string", "description": "Update channel, default stable." },
+        "label": { "type": "string", "description": "Added to the file names." },
+        "notes": { "type": "string", "description": "Release notes for the update manifest, as text." }
+      },
+      "required": ["game"]
+    }
+  },
+  {
+    "name": "update_hearken",
+    "description": "Move a game to the latest Hearken: changes its Cargo.toml pins and Cargo.lock. A newer Hearken can need changes in the game, so run its tests after.",
+    "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true },
+    "inputSchema": {
+      "type": "object",
+      "properties": { "game": { "type": "string" } },
+      "required": ["game"]
+    }
+  },
+  {
+    "name": "release_keys",
+    "description": "Where a game's seal key and update key are kept, and whether they match the game. Never shows the secrets.",
+    "annotations": { "readOnlyHint": true },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "game": { "type": "string" },
+        "key": { "type": "string", "enum": ["seal", "update"] }
+      },
+      "required": ["game", "key"]
+    }
+  },
+  {
+    "name": "check_computer",
+    "description": "Whether this computer has what building a game needs, and how to get what is missing.",
+    "annotations": { "readOnlyHint": true },
+    "inputSchema": { "type": "object", "properties": {} }
+  },
+  {
+    "name": "job_status",
+    "description": "Wait up to 45 seconds for a job that was still running, then return its result, or how far it has got.",
+    "annotations": { "readOnlyHint": true },
+    "inputSchema": {
+      "type": "object",
+      "properties": { "job": { "type": "integer" } },
+      "required": ["job"]
+    }
+  },
+  {
+    "name": "job_stop",
+    "description": "Stop a running job.",
+    "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
+    "inputSchema": {
+      "type": "object",
+      "properties": { "job": { "type": "integer" } },
+      "required": ["job"]
+    }
+  },
+  {
+    "name": "playtest_start",
+    "description": "Build a game and open it for you to play with the other playtest tools. The real window opens, with speech and sound the person at the computer hears; saves go to a sandbox. Replies with what was heard. If the build is still going, call this again. For reaction-time play, turn playtest_lockstep on: game time then waits between calls.",
+    "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
+    "inputSchema": {
+      "type": "object",
+      "properties": { "game": { "type": "string" } },
+      "required": ["game"]
+    }
+  }
+]
