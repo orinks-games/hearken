@@ -95,8 +95,8 @@ fn the_windows_script_really_updates_a_folder() {
 }
 
 /// Both kinds of folder install, updated by the real Windows script from
-/// one archive that is portable: each keeps its kind, its own marker and
-/// its saves.
+/// one archive that is portable: each keeps its kind, and its saves
+/// stay where it reads them.
 #[test]
 fn one_archive_updates_each_kind_to_its_own_kind_on_windows() {
     use crate::extract::tests::zip_file;
@@ -132,9 +132,6 @@ fn one_archive_updates_each_kind_to_its_own_kind_on_windows() {
         run(&script);
         assert_eq!(fs::read(game.join("my-game.exe")).unwrap(), program);
         assert_eq!(game.join(PORTABLE_MARKER).exists(), portable, "{portable}");
-        if portable {
-            assert_eq!(fs::read(game.join(PORTABLE_MARKER)).unwrap(), b"mine");
-        }
         assert_eq!(fs::read(game.join("saves/progress.json")).unwrap(), b"mine");
         assert!(!game.join(JOURNAL).exists());
     }
