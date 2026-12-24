@@ -58,6 +58,20 @@
     }
   },
   {
+    "name": "search_files",
+    "description": "Find text in a game's files, any case. Replies with each line's file and number.",
+    "annotations": { "readOnlyHint": true },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "game": { "type": "string" },
+        "text": { "type": "string" },
+        "path": { "type": "string", "description": "Only in this folder of the game." }
+      },
+      "required": ["game", "text"]
+    }
+  },
+  {
     "name": "write_file",
     "description": "Create a text file in a game, or replace all of one. To change part of a file, use edit_file.",
     "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": false },
@@ -88,11 +102,16 @@
   },
   {
     "name": "test_game",
-    "description": "Run a game's tests (cargo test). filter: only tests whose name contains it. A long run replies with a job number for job_status.",
+    "description": "Run a game's tests (cargo test) and say how many passed in each test program, or what failed. In a game of many packages, name the one you changed: without package, every one is built, which can take minutes. A long run replies with a job number for job_status.",
     "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
     "inputSchema": {
       "type": "object",
-      "properties": { "game": { "type": "string" }, "filter": { "type": "string" } },
+      "properties": {
+        "game": { "type": "string" },
+        "package": { "type": "string", "description": "Only this Cargo package's tests. A wrong name replies with the right ones." },
+        "filter": { "type": "string", "description": "Only tests whose name contains this." },
+        "wait": { "type": "integer", "minimum": 0, "maximum": 1800, "description": "Seconds to wait for it before replying that it still runs. Default 45. Use more only if your app allows long calls." }
+      },
       "required": ["game"]
     }
   },
@@ -152,11 +171,14 @@
   },
   {
     "name": "job_status",
-    "description": "Wait up to 45 seconds for a job that was still running, then return its result, or how far it has got.",
+    "description": "Wait for a job that was still running, then return its result, or how far it has got.",
     "annotations": { "readOnlyHint": true },
     "inputSchema": {
       "type": "object",
-      "properties": { "job": { "type": "integer" } },
+      "properties": {
+        "job": { "type": "integer" },
+        "wait": { "type": "integer", "minimum": 0, "maximum": 1800, "description": "Seconds to wait for it before replying that it still runs. Default 45. Use more only if your app allows long calls." }
+      },
       "required": ["job"]
     }
   },
@@ -172,12 +194,41 @@
   },
   {
     "name": "playtest_start",
-    "description": "Build a game and open it for you to play with the other playtest tools. The real window opens, with speech and sound the person at the computer hears; saves go to a sandbox. Replies with what was heard. If the build is still going, call this again. For reaction-time play, turn playtest_lockstep on: game time then waits between calls.",
+    "description": "Build a game and open it for you to play with the other playtest tools. The real window opens, with speech and sound the person at the computer hears; saves go to a sandbox. Replies with what was heard. If the build is still going, call this again with the same arguments. For reaction-time play, turn playtest_lockstep on: game time then waits between calls.",
     "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
     "inputSchema": {
       "type": "object",
-      "properties": { "game": { "type": "string" } },
+      "properties": {
+        "game": { "type": "string" },
+        "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Environment variables for the game, such as one it reads its date from." },
+        "hide_sounds": { "type": "array", "items": { "type": "string" }, "description": "Leave sounds whose name contains one of these, such as music, out of replies. They still play, and a recording's log still has them." },
+        "wait": { "type": "integer", "minimum": 0, "maximum": 1800, "description": "Seconds to wait for it before replying that it still runs. Default 45. Use more only if your app allows long calls." }
+      },
       "required": ["game"]
+    }
+  },
+  {
+    "name": "playtest_steps",
+    "description": "Make several playtest calls in one, in order, and return what each heard. Much quicker than a call for each key: use it for menus, set moves and long runs. Stops early if a step fails, a wait_for is not heard, until is heard or the time is up, and says so.",
+    "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Each names a tool (press, pad, hold, release, gesture, wait, wait_for, listen, screen, lockstep, record_start or record_stop) beside that tool's own arguments, e.g. {\"tool\": \"press\", \"key\": \"down\", \"times\": 2}.",
+          "items": {
+            "type": "object",
+            "properties": { "tool": { "type": "string" } },
+            "required": ["tool"]
+          }
+        },
+        "repeat": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Times to go through the steps. Default 1; 1000 steps at most in all." },
+        "until": { "type": "string", "description": "Stop once a reply other than screen's contains this, any case." },
+        "seconds": { "type": "number", "minimum": 1, "maximum": 1800, "description": "Start no new step after this long. Default 45. Use more only if your app allows long calls." }
+      },
+      "required": ["steps"]
     }
   }
 ]
