@@ -579,6 +579,38 @@ Simulator. See [`docs/ios.md`](docs/ios.md). Games play there with
 gestures, declared per action beside the keys; see
 [`docs/touch.md`](docs/touch.md).
 
+### Make games from an AI app
+
+`hearken mcp` is an MCP server. Through it an AI app can make a game from
+a template, read and change its files, run its tests, open it for you to
+play, play it itself, pack a release, move it to the latest Hearken and
+check your computer. It also has these docs.
+
+In Claude Desktop on Windows, open `hearken.mcpb`, choose Install and pick
+the folder for your games. The file holds its own copy of the command;
+`node extension/build.mjs` makes it. Building a game still needs Rust and
+the rest, which `hearken doctor` checks.
+
+For the other AI apps on your computer, run
+
+```
+hearken mcp --add
+```
+
+It adds Hearken to Claude Code, the ChatGPT desktop app and Codex, Gemini
+CLI, GitHub Copilot CLI, Visual Studio Code and Cursor, whichever it finds.
+Another app that starts MCP servers needs the command `hearken` and the
+argument `mcp`.
+
+Games go in `Hearken Games` in your home folder. To use another folder,
+put its path after `mcp`. The file tools reach only the games inside it.
+Building or testing a game runs its code on your computer, so an app you
+connect can run programs as you.
+
+When the app plays a game, the real window opens and you hear it. Its
+saves are kept apart from yours. A game needs no setup for this, and a
+release never contains it.
+
 ### Sealed saves
 
 A game that keeps high scores, unlocks or progress can stop players
@@ -616,7 +648,8 @@ the player's own. A sealed release ignores `MY_GAME_DATA_DIR`.
 
 The key is the game's own, the same for every release, so updates keep
 players' saves. The first `hearken release` makes it in your config
-folder (`hearken/seal-keys/<package>.key`) and says where. **Back it up:**
+folder (`hearken/seal-keys/<package>.key`; on Windows, `.hearken` in your
+home folder) and says where. **Back it up:**
 if it is lost, players' saves stop loading in the next release. It also
 prints a `seal-id = "k1:..."` line to commit; from then on a release with
 no key, or another key, is refused. On CI, store the key
