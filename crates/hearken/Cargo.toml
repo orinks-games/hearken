@@ -14,6 +14,8 @@ links = "hearken"
 default = ["kira", "testing", "visuals"]
 visuals = ["hearken-app/visuals"]
 kira = ["hearken-app/kira"]
+# Optional SOFA convolution for games using an acoustic scene.
+hrtf = ["kira", "hearken-app/hrtf"]
 # `hearken::Headless` and `hearken::testing`, for a game's own tests.
 testing = ["hearken-app/testing"]
 # `--agent-server`, the MCP server an agent plays the real game through. Turn
