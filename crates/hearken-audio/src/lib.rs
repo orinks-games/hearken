@@ -11,6 +11,7 @@ mod clips;
 #[cfg(feature = "kira")]
 mod decode;
 mod feed;
+mod headphones;
 #[cfg(feature = "kira")]
 mod kira;
 mod open;
@@ -19,11 +20,15 @@ mod recording;
 mod silent;
 mod slots;
 mod spatial;
+pub mod take;
 mod types;
 mod voicing;
 
 #[cfg(feature = "kira")]
-pub use self::kira::{DeviceBackend, DeviceError, GainCurve, KiraBackend, PanLaw};
+pub use self::kira::{
+    output_wakes, set_output_suspended, wake_output, DeviceBackend, DeviceError, GainCurve,
+    KiraBackend, PanLaw,
+};
 pub use acoustic::{
     AcousticDsp, AcousticGain, AcousticSettings, AcousticVoice, ObstacleSense, ReverbSend,
     RoomReverbDsp,
@@ -38,6 +43,7 @@ pub use clips::{
 #[cfg(feature = "kira")]
 pub use decode::{probe_clip, ClipInfo};
 pub use feed::{Feed, FeedRead};
+pub use headphones::{HeadphoneDsp, HeadphoneSource};
 /// The acoustic model the acoustic path renders: scenes, materials and
 /// queries.
 pub use hearken_acoustics as acoustics;
@@ -46,5 +52,6 @@ pub use pool::{Audio, Fades, Heard, LiveSound, PlayError, Sound};
 pub use recording::{Call, Recorder, RecordingBackend};
 pub use silent::SilentBackend;
 pub use spatial::{place, Placement, SpatialConfig};
+pub use take::{Take, TakeEvent, TakeState};
 pub use types::{Bus, Listener, LoopRegion, Mix, Ramps, Start, Vec3};
 pub use voicing::{CabSpeakers, CabSpeakersDsp, CabSpeakersParams, CabTone, Insert, Reflection};

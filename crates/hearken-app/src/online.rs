@@ -32,6 +32,12 @@ pub struct OnlineConfig {
     pub url: String,
     /// The site's name as the player hears it: "orinks.net".
     pub site: String,
+    /// Whether players can play as guests, with no account: the server
+    /// names them from word lists (`activate/guest`).
+    pub guests: bool,
+    /// Whether the server has rooms for play between players (`rooms/`),
+    /// so `ctx.rooms` and the Online play screens are offered.
+    pub rooms: bool,
 }
 
 impl OnlineConfig {
@@ -39,7 +45,22 @@ impl OnlineConfig {
         OnlineConfig {
             url: url.into(),
             site: site.into(),
+            guests: false,
+            rooms: false,
         }
+    }
+
+    /// Lets players play as guests, with no account.
+    pub fn with_guests(mut self) -> Self {
+        self.guests = true;
+        self
+    }
+
+    /// Offers play between players through the server's rooms
+    /// (`ctx.rooms`); the server must have a rooms store and room kinds.
+    pub fn with_rooms(mut self) -> Self {
+        self.rooms = true;
+        self
     }
 
     /// Whether the URL is one the game will send a token to.
@@ -83,10 +104,18 @@ pub trait Transport: Send + Sync + 'static {
     /// POSTs `body` to `url`, with the token as `Authorization: Bearer`.
     /// `Err` only when no answer came at all (no network, a timeout).
     fn post(&self, url: &str, token: Option<&str>, body: Body) -> Result<Reply, String>;
+
+    /// GETs `url`, with the token when there is one. A transport that
+    /// cannot answers `Err`, as if offline.
+    fn get(&self, url: &str, token: Option<&str>) -> Result<Reply, String> {
+        let _ = (url, token);
+        Err("this transport cannot read".into())
+    }
 }
 
 /// The longest answer read from a server.
-pub const MAX_REPLY_BYTES: u64 = 256 * 1024;
+/// Big enough for a synced file (`saves/<name>`), a megabyte before base64.
+pub const MAX_REPLY_BYTES: u64 = 2 * 1024 * 1024;
 
 /// HTTPS through ureq. Redirects are not followed, so a token is only ever
 /// sent to the URL the game names.
@@ -124,19 +153,40 @@ impl Transport for HttpTransport {
         let response = match sent {
             Ok(response) => response,
             Err(ureq::Error::Status(_, response)) => response,
-            Err(e) => return Err(e.kind().to_string()),
+            Err(e) => {
+                log::warn!("online: POST failed ({}): {e}", e.kind());
+                return Err(e.kind().to_string());
+            }
         };
-        let status = response.status();
-        let mut text = String::new();
-        use std::io::Read;
-        let _ = response
-            .into_reader()
-            .take(MAX_REPLY_BYTES)
-            .read_to_string(&mut text);
-        Ok(Reply {
-            status,
-            body: serde_json::from_str(&text).unwrap_or(Value::Null),
-        })
+        Ok(read_reply(response))
+    }
+
+    fn get(&self, url: &str, token: Option<&str>) -> Result<Reply, String> {
+        let mut request = self.agent.get(url).set("Accept", "application/json");
+        if let Some(token) = token {
+            request = request.set("Authorization", &format!("Bearer {token}"));
+        }
+        match request.call() {
+            Ok(response) | Err(ureq::Error::Status(_, response)) => Ok(read_reply(response)),
+            Err(e) => {
+                log::warn!("online: GET failed ({}): {e}", e.kind());
+                Err(e.kind().to_string())
+            }
+        }
+    }
+}
+
+fn read_reply(response: ureq::Response) -> Reply {
+    let status = response.status();
+    let mut text = String::new();
+    use std::io::Read;
+    let _ = response
+        .into_reader()
+        .take(MAX_REPLY_BYTES)
+        .read_to_string(&mut text);
+    Reply {
+        status,
+        body: serde_json::from_str(&text).unwrap_or(Value::Null),
     }
 }
 
@@ -216,6 +266,14 @@ pub enum OnlineError {
     },
     /// The code expired before the player entered it.
     CodeExpired,
+}
+
+/// "a" or "an" before a site's name: "an orinks.net account".
+pub fn article(site: &str) -> &'static str {
+    match site.chars().next().map(|c| c.to_ascii_lowercase()) {
+        Some('a' | 'e' | 'i' | 'o' | 'u') => "an",
+        _ => "a",
+    }
 }
 
 impl OnlineError {
@@ -305,13 +363,19 @@ pub enum Connect {
     Idle,
     /// Asking the server for a code.
     Asking,
-    /// Waiting for the player to enter `code` at `url`.
+    /// Waiting for the player to enter `code` at `url`; `opened` when
+    /// the page was opened in the player's browser.
     Waiting {
         code: String,
         url: String,
+        opened: bool,
     },
     /// Connected as `name`.
     Connected {
+        name: String,
+    },
+    /// A guest's new name, from [`Online::new_guest_name`].
+    Renamed {
         name: String,
     },
     Failed(OnlineError),
@@ -337,8 +401,10 @@ const MAX_CONNECT: Duration = Duration::from_secs(15 * 60);
 
 enum Msg {
     Done(Ticket, u64, Result<Value, OnlineError>),
-    Code(u64, String, String),
-    Connected(u64, String, String),
+    /// The code, the page to speak, and the page to open.
+    Code(u64, String, String, String),
+    Connected(u64, String, String, bool),
+    Renamed(u64, String),
     ConnectFailed(u64, OnlineError),
 }
 
@@ -348,9 +414,13 @@ pub struct Online {
     transport: Arc<dyn Transport>,
     token: Option<Secret>,
     name: Option<String>,
+    guest: bool,
     /// Counts tokens, so a late "signed out" for an old token cannot
     /// disconnect the account the player has connected since.
     token_gen: u64,
+    /// Answers the server gave, of any kind: it grows whenever the server
+    /// is reachable, so a caller waiting out an outage can look again.
+    reached: u64,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     next: u64,
@@ -361,7 +431,12 @@ pub struct Online {
     cancel: Option<Arc<AtomicBool>>,
     /// The account changed and `settings.json` needs saving.
     changed: bool,
+    /// Opens a page in the player's browser; `None` in tests and agent runs.
+    opener: Option<Opener>,
 }
+
+/// Opens `url` in the player's browser, `true` when it did.
+pub type Opener = Box<dyn Fn(&str) -> bool + Send>;
 
 impl Online {
     /// The connection for a game with `config` (`None`: no online play),
@@ -380,7 +455,9 @@ impl Online {
             transport: Arc::new(HttpTransport::default()),
             token: saved.token.clone().filter(|t| !t.0.is_empty()),
             name: saved.name.clone(),
+            guest: saved.guest,
             token_gen: 0,
+            reached: 0,
             tx,
             rx,
             next: 1,
@@ -390,12 +467,30 @@ impl Online {
             connect_gen: 0,
             cancel: None,
             changed: false,
+            opener: None,
         }
+    }
+
+    /// Opens the page to enter a connect code on with `opener`, as the app
+    /// does with the system browser.
+    pub fn set_opener(&mut self, opener: Opener) {
+        self.opener = Some(opener);
     }
 
     /// Sends requests through `transport` instead, as a test does.
     pub fn set_transport(&mut self, transport: Arc<dyn Transport>) {
         self.transport = transport;
+    }
+
+    /// Holds `token` as `name`'s, as a test of a screen does in place of
+    /// connecting.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn hold_account(&mut self, token: &str, name: &str) {
+        self.token = Some(Secret(token.to_string()));
+        self.name = Some(name.to_string());
+        self.guest = false;
+        self.token_gen += 1;
     }
 
     /// Whether the game has a server.
@@ -416,6 +511,26 @@ impl Online {
     /// The name the server knows the player by.
     pub fn player_name(&self) -> Option<&str> {
         self.name.as_deref()
+    }
+
+    /// Whether the server has rooms for play between players.
+    pub fn offers_rooms(&self) -> bool {
+        self.config.as_ref().is_some_and(|c| c.rooms)
+    }
+
+    /// The bearer token held, for `ctx.rooms` to send with its requests.
+    pub(crate) fn token(&self) -> Option<&str> {
+        self.token.as_ref().map(|t| t.0.as_str())
+    }
+
+    /// Whether the server lets players play as guests.
+    pub fn offers_guests(&self) -> bool {
+        self.config.as_ref().is_some_and(|c| c.guests)
+    }
+
+    /// Whether the player is connected as a guest, with no account.
+    pub fn is_guest(&self) -> bool {
+        self.guest && self.token.is_some()
     }
 
     /// Sends `run` as a run of `kind` in the background. The answer comes
@@ -454,6 +569,123 @@ impl Online {
         Ok(self.send(url, token, Body::Json(json!({})), Answer::Whole))
     }
 
+    /// Reads `path` from the server, such as `"safecracker-daily/top"`: a
+    /// handler's `read`, a board or a total. The answer, through
+    /// [`Online::result`], is the whole JSON body. The token goes along
+    /// when an account is connected, so a board can say where you are.
+    pub fn read(&mut self, path: &str) -> Result<Ticket, OnlineError> {
+        let config = self.config.clone().ok_or(OnlineError::NotOffered)?;
+        let mut parts = path.split('/');
+        if !parts.next().is_some_and(valid_kind)
+            || !parts.all(|p| {
+                !p.is_empty()
+                    && p.len() <= 64
+                    && p.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+        {
+            return Err(OnlineError::BadKind);
+        }
+        if self.in_flight.len() >= MAX_IN_FLIGHT {
+            return Err(OnlineError::Busy);
+        }
+        let url = config.endpoint(path);
+        let token = self.token.clone();
+        Ok(self.get(url, token))
+    }
+
+    /// Asks for the newest copy of the synced file `name` kept with the
+    /// account (`GET saves/<name>/head`): `{ account, save: { revision,
+    /// hash, bytes, format, at } | null }`. Needs an account. See
+    /// [`crate::sync`], which drives these three calls.
+    pub fn save_head(&mut self, name: &str) -> Result<Ticket, OnlineError> {
+        self.save_get(&format!("saves/{name}/head"), name)
+    }
+
+    /// Downloads the newest copy of `name` (`GET saves/<name>`):
+    /// `{ revision, hash, format, content }`, `content` in base64.
+    pub fn save_download(&mut self, name: &str) -> Result<Ticket, OnlineError> {
+        self.save_get(&format!("saves/{name}"), name)
+    }
+
+    /// Uploads `content` (already sealed) as the next revision of `name`,
+    /// made from revision `base` (0 for none). The server refuses it as
+    /// `Refused { code: "stale" }` when the account has a newer revision.
+    pub fn save_upload(
+        &mut self,
+        name: &str,
+        base: u64,
+        format: u32,
+        content: &[u8],
+        card: Option<Value>,
+    ) -> Result<Ticket, OnlineError> {
+        let config = self.config.clone().ok_or(OnlineError::NotOffered)?;
+        if !valid_kind(name) {
+            return Err(OnlineError::BadKind);
+        }
+        let token = self.token.clone().ok_or(OnlineError::NotConnected)?;
+        if self.in_flight.len() >= MAX_IN_FLIGHT {
+            return Err(OnlineError::Busy);
+        }
+        let mut body = json!({
+            "base": base,
+            "format": format,
+            "hash": crate::sync::sha256_hex(content),
+            "content": crate::sync::base64(content),
+        });
+        if let Some(card) = card {
+            body["card"] = card;
+        }
+        let url = config.endpoint(&format!("saves/{name}"));
+        Ok(self.send(url, token, Body::Json(body), Answer::Whole))
+    }
+
+    fn save_get(&mut self, path: &str, name: &str) -> Result<Ticket, OnlineError> {
+        let config = self.config.clone().ok_or(OnlineError::NotOffered)?;
+        if !valid_kind(name) {
+            return Err(OnlineError::BadKind);
+        }
+        let token = self.token.clone().ok_or(OnlineError::NotConnected)?;
+        if self.in_flight.len() >= MAX_IN_FLIGHT {
+            return Err(OnlineError::Busy);
+        }
+        Ok(self.get(config.endpoint(path), Some(token)))
+    }
+
+    fn get(&mut self, url: String, token: Option<Secret>) -> Ticket {
+        let ticket = Ticket(self.next);
+        self.next += 1;
+        self.in_flight.insert(ticket);
+        let transport = self.transport.clone();
+        let tx = self.tx.clone();
+        let generation = self.token_gen;
+        std::thread::spawn(move || {
+            let answer = match transport.get(&url, token.as_ref().map(|t| t.0.as_str())) {
+                Err(e) => {
+                    log::info!("online: no answer from the server: {e}");
+                    Err(OnlineError::Offline)
+                }
+                Ok(reply) if reply.status == 200 => Ok(reply.body),
+                Ok(reply) => Err(OnlineError::from_reply(&reply)),
+            };
+            let _ = tx.send(Msg::Done(ticket, generation, answer));
+        });
+        ticket
+    }
+
+    /// Which account's token is held now: changes each time one is
+    /// connected, swapped or forgotten, so a sync can tell a new account
+    /// from the one it last spoke for.
+    pub fn account_generation(&self) -> u64 {
+        self.token_gen
+    }
+
+    /// How many answers the server has given since the game started: when
+    /// it grows, the server is reachable again.
+    pub fn reached(&self) -> u64 {
+        self.reached
+    }
+
     fn send(&mut self, url: String, token: Secret, body: Body, answer: Answer) -> Ticket {
         let ticket = Ticket(self.next);
         self.next += 1;
@@ -477,6 +709,29 @@ impl Online {
             let _ = tx.send(Msg::Done(ticket, generation, answer));
         });
         ticket
+    }
+
+    /// Waits up to `timeout` for `ticket`'s answer and takes it, as a game
+    /// closing down does for one last request. `None` when it did not come.
+    pub fn wait(
+        &mut self,
+        ticket: Ticket,
+        timeout: Duration,
+    ) -> Option<Result<Value, OnlineError>> {
+        let until = Instant::now() + timeout;
+        loop {
+            if self.update() {
+                // Keep the account change for the app to save.
+                self.changed = true;
+            }
+            if let Some(answer) = self.result(ticket) {
+                return Some(answer);
+            }
+            if !self.is_pending(ticket) || Instant::now() >= until {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Whether `ticket`'s run is still on its way.
@@ -508,11 +763,87 @@ impl Online {
         self.connect = Connect::Asking;
         let transport = self.transport.clone();
         let tx = self.tx.clone();
+        // A guest's token goes with the request, so its scores follow it to
+        // the account.
+        let guest = self.is_guest().then(|| self.token.clone()).flatten();
         std::thread::spawn(move || {
-            let msg = match activate(&*transport, &config, &cancel, &tx, generation) {
-                Ok(Some((token, name))) => Msg::Connected(generation, token, name),
+            let msg = match activate(
+                &*transport,
+                &config,
+                guest.as_ref(),
+                &cancel,
+                &tx,
+                generation,
+            ) {
+                Ok(Some((token, name))) => Msg::Connected(generation, token, name, false),
                 Ok(None) => return,
                 Err(e) => Msg::ConnectFailed(generation, e),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    /// Starts playing as a guest: the server makes a player with a name
+    /// of its choosing. Watch [`Online::connect_state`].
+    pub fn play_as_guest(&mut self) {
+        let Some(config) = self.config.clone().filter(|c| c.guests) else {
+            self.connect = Connect::Failed(OnlineError::NotOffered);
+            return;
+        };
+        self.cancel_connect();
+        self.connect_gen += 1;
+        let generation = self.connect_gen;
+        self.connect = Connect::Asking;
+        let transport = self.transport.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let msg = match transport.post(
+                &config.endpoint("activate/guest"),
+                None,
+                Body::Json(json!({})),
+            ) {
+                Err(_) => Msg::ConnectFailed(generation, OnlineError::Offline),
+                Ok(reply) if reply.status == 200 => match read_token(&reply) {
+                    Some((token, name)) => Msg::Connected(generation, token, name, true),
+                    None => Msg::ConnectFailed(generation, OnlineError::Unavailable),
+                },
+                Ok(reply) => Msg::ConnectFailed(generation, OnlineError::from_reply(&reply)),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    /// Asks the server for another guest name. Watch
+    /// [`Online::connect_state`] for [`Connect::Renamed`].
+    pub fn new_guest_name(&mut self) {
+        let (Some(config), Some(token)) = (self.config.clone(), self.token.clone()) else {
+            self.connect = Connect::Failed(OnlineError::NotConnected);
+            return;
+        };
+        if !self.guest {
+            self.connect = Connect::Failed(OnlineError::NotConnected);
+            return;
+        }
+        self.cancel_connect();
+        self.connect_gen += 1;
+        let generation = self.connect_gen;
+        self.connect = Connect::Asking;
+        let transport = self.transport.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let msg = match transport.post(
+                &config.endpoint("activate/rename"),
+                Some(&token.0),
+                Body::Json(json!({})),
+            ) {
+                Err(_) => Msg::ConnectFailed(generation, OnlineError::Offline),
+                Ok(reply) if reply.status == 200 => match reply.body["name"].as_str() {
+                    Some(name) if !clean_text(name, 32).is_empty() => {
+                        Msg::Renamed(generation, clean_name(Some(name)))
+                    }
+                    _ => Msg::ConnectFailed(generation, OnlineError::Unavailable),
+                },
+                Ok(reply) => Msg::ConnectFailed(generation, OnlineError::from_reply(&reply)),
             };
             let _ = tx.send(msg);
         });
@@ -523,7 +854,10 @@ impl Online {
         if let Some(cancel) = self.cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
-        if !matches!(self.connect, Connect::Connected { .. }) {
+        if !matches!(
+            self.connect,
+            Connect::Connected { .. } | Connect::Renamed { .. }
+        ) {
             self.connect = Connect::Idle;
         }
     }
@@ -540,10 +874,17 @@ impl Online {
         self.forget();
     }
 
+    /// Forgets the account because another client of the token (`ctx.rooms`)
+    /// heard the server no longer knows it.
+    pub(crate) fn signed_out_elsewhere(&mut self) {
+        self.forget();
+    }
+
     fn forget(&mut self) {
         if self.token.is_some() || self.name.is_some() {
             self.token = None;
             self.name = None;
+            self.guest = false;
             self.token_gen += 1;
             self.changed = true;
         }
@@ -556,6 +897,9 @@ impl Online {
             match msg {
                 Msg::Done(ticket, generation, answer) => {
                     self.in_flight.remove(&ticket);
+                    if answer != Err(OnlineError::Offline) {
+                        self.reached += 1;
+                    }
                     if answer == Err(OnlineError::SignedOut) && generation == self.token_gen {
                         self.forget();
                     }
@@ -564,19 +908,31 @@ impl Online {
                         self.done.pop_front();
                     }
                 }
-                Msg::Code(generation, code, url) if generation == self.connect_gen => {
+                Msg::Code(generation, code, url, open) if generation == self.connect_gen => {
                     if !matches!(self.connect, Connect::Idle) {
-                        self.connect = Connect::Waiting { code, url };
+                        let opened = !open.is_empty()
+                            && self.opener.as_ref().is_some_and(|opener| opener(&open));
+                        self.connect = Connect::Waiting { code, url, opened };
                     }
                 }
-                Msg::Connected(generation, token, name) if generation == self.connect_gen => {
+                Msg::Connected(generation, token, name, guest)
+                    if generation == self.connect_gen =>
+                {
                     if !matches!(self.connect, Connect::Idle) {
                         self.token = Some(Secret(token));
                         self.name = Some(name.clone());
+                        self.guest = guest;
                         self.token_gen += 1;
                         self.changed = true;
                         self.cancel = None;
                         self.connect = Connect::Connected { name };
+                    }
+                }
+                Msg::Renamed(generation, name) if generation == self.connect_gen => {
+                    if !matches!(self.connect, Connect::Idle) && self.guest {
+                        self.name = Some(name.clone());
+                        self.changed = true;
+                        self.connect = Connect::Renamed { name };
                     }
                 }
                 Msg::ConnectFailed(generation, e)
@@ -596,458 +952,17 @@ impl Online {
         OnlineSettings {
             token: self.token.clone(),
             name: self.name.clone(),
+            guest: self.guest && self.token.is_some(),
+            ..OnlineSettings::default()
         }
     }
 }
 
-/// Whether `c` is spoken or shown as nothing, or as a break: control
-/// characters, line and paragraph separators, and the invisible format
-/// characters (zero-width spaces and joiners, direction overrides, the
-/// byte-order mark) a hostile server could use to disguise text.
-fn hidden(c: char) -> bool {
-    c.is_control()
-        || matches!(c,
-            '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}')
-}
-
-/// Text from the server, made safe to speak and log: hidden characters
-/// dropped, runs of whitespace made one space, at most `max` characters.
-pub fn clean_text(text: &str, max: usize) -> String {
-    let mut out = String::new();
-    for word in text
-        .chars()
-        .filter(|c| !hidden(*c) || c.is_whitespace())
-        .map(|c| if c.is_whitespace() { ' ' } else { c })
-        .collect::<String>()
-        .split(' ')
-        .filter(|w| !w.is_empty())
-    {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(word);
-    }
-    out.chars().take(max).collect::<String>().trim().to_string()
-}
-
-/// The host of an `http(s)://` URL, lowercased, without a port.
-fn host_of(url: &str) -> Option<String> {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
-    let host = rest.split(['/', '?', '#']).next()?;
-    if host.contains('@') {
-        return None;
-    }
-    let host = host.rsplit_once(':').map_or(host, |(h, _)| h);
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
-}
-
-/// A name from the server, cut to something sensible to speak.
-fn clean_name(name: Option<&str>) -> String {
-    let name = clean_text(name.unwrap_or(""), 32);
-    if name.is_empty() {
-        "your account".to_string()
-    } else {
-        name.to_string()
-    }
-}
-
-/// The connect flow: a code from `activate/start`, then `activate/poll`
-/// until the player has entered it. `Ok(None)` when cancelled.
-fn activate(
-    transport: &dyn Transport,
-    config: &OnlineConfig,
-    cancel: &AtomicBool,
-    tx: &Sender<Msg>,
-    generation: u64,
-) -> Result<Option<(String, String)>, OnlineError> {
-    let started = transport
-        .post(
-            &config.endpoint("activate/start"),
-            None,
-            Body::Json(json!({})),
-        )
-        .map_err(|_| OnlineError::Offline)?;
-    if started.status != 200 {
-        return Err(OnlineError::from_reply(&started));
-    }
-    let body = &started.body;
-    let (Some(device), Some(code)) = (body["device_code"].as_str(), body["user_code"].as_str())
-    else {
-        return Err(OnlineError::Unavailable);
-    };
-    let code: String = code
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-        .take(16)
-        .collect();
-    // The page to enter the code on is spoken only when it is on the game's
-    // own server; anything else is a server trying to send the player
-    // somewhere, and the site's name is spoken instead.
-    let url = clean_text(body["verify_url"].as_str().unwrap_or(""), 200);
-    let url =
-        if url.contains(' ') || host_of(&url).is_none() || host_of(&url) != host_of(&config.url) {
-            String::new()
-        } else {
-            url
-        };
-    if code.is_empty() || device.len() > 128 {
-        return Err(OnlineError::Unavailable);
-    }
-    let device = device.to_string();
-    let _ = tx.send(Msg::Code(generation, code, url));
-    let expires = body["expires_in"]
-        .as_u64()
-        .map_or(MAX_CONNECT, |s| Duration::from_secs(s).min(MAX_CONNECT));
-    let mut interval = Duration::from_secs(body["interval"].as_u64().unwrap_or(5).clamp(2, 30));
-    let until = Instant::now() + expires;
-    while Instant::now() < until {
-        // Sleep in small slices, so a cancel is noticed at once.
-        let wake = Instant::now() + interval;
-        while Instant::now() < wake {
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(None);
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let reply = match transport.post(
-            &config.endpoint("activate/poll"),
-            None,
-            Body::Json(json!({ "device_code": device })),
-        ) {
-            Ok(reply) => reply,
-            // A dropped poll is tried again; the code is still good.
-            Err(_) => continue,
-        };
-        match (reply.status, reply.body["status"].as_str()) {
-            (200, Some("ready")) => {
-                let Some(token) = reply.body["token"].as_str().filter(|t| {
-                    (16..=512).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_graphic())
-                }) else {
-                    return Err(OnlineError::Unavailable);
-                };
-                let name = clean_name(reply.body["name"].as_str());
-                return Ok(Some((token.to_string(), name)));
-            }
-            (200, _) => {}
-            (429, _) => interval = (interval * 2).min(Duration::from_secs(30)),
-            (410, _) => return Err(OnlineError::CodeExpired),
-            (500..=599, _) => {}
-            _ => return Err(OnlineError::from_reply(&reply)),
-        }
-    }
-    Err(OnlineError::CodeExpired)
-}
-
-/// A code as the player hears it: each character on its own, with a pause
-/// at the dash. "A, B, C, 4, then D, E, F, 7".
-pub fn spell_code(code: &str) -> String {
-    code.split('-')
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            part.chars()
-                .map(|c| c.to_ascii_uppercase().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .collect::<Vec<_>>()
-        .join(", then ")
-}
-
+mod activation;
+#[cfg(feature = "live")]
+mod live;
 #[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-    use std::sync::Mutex;
+pub(crate) mod tests;
 
-    /// Answers each request from a script, and remembers what was sent.
-    #[derive(Default)]
-    pub struct Scripted {
-        pub sent: Mutex<Vec<(String, Option<String>)>>,
-        pub replies: Mutex<VecDeque<Result<Reply, String>>>,
-    }
-
-    impl Scripted {
-        pub fn answering(replies: Vec<Result<Reply, String>>) -> Arc<Scripted> {
-            Arc::new(Scripted {
-                sent: Mutex::default(),
-                replies: Mutex::new(replies.into()),
-            })
-        }
-    }
-
-    impl Transport for Scripted {
-        fn post(&self, url: &str, token: Option<&str>, _body: Body) -> Result<Reply, String> {
-            self.sent
-                .lock()
-                .unwrap()
-                .push((url.to_string(), token.map(String::from)));
-            self.replies
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or_else(|| Err("no more replies".into()))
-        }
-    }
-
-    pub fn reply(status: u16, body: Value) -> Result<Reply, String> {
-        Ok(Reply { status, body })
-    }
-
-    fn config() -> Option<OnlineConfig> {
-        Some(OnlineConfig::new(
-            "https://example.test/api/games/g",
-            "example.test",
-        ))
-    }
-
-    fn connected() -> OnlineSettings {
-        OnlineSettings {
-            token: Some(Secret("t".repeat(32))),
-            name: Some("Ada".into()),
-        }
-    }
-
-    fn run() -> Run {
-        Run {
-            build: hearken_replay::BuildId([1; 32]),
-            rules: "coin-dash".into(),
-            seed: 1,
-            context: "null".into(),
-            ticks: 1,
-            inputs: Vec::new(),
-        }
-    }
-
-    fn wait(online: &mut Online, ticket: Ticket) -> Result<Value, OnlineError> {
-        for _ in 0..500 {
-            online.update();
-            if let Some(answer) = online.result(ticket) {
-                return answer;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        panic!("no answer");
-    }
-
-    #[test]
-    fn only_https_or_this_computer() {
-        for ok in [
-            "https://orinks.net/api/games/wickets",
-            "http://localhost:8787",
-            "http://127.0.0.1",
-        ] {
-            assert!(OnlineConfig::new(ok, "x").url_allowed(), "{ok}");
-        }
-        for bad in [
-            "http://orinks.net",
-            "http://localhost.evil.test",
-            "https://",
-            "https://a.test/?x=1",
-            "https://user@a.test",
-            "ftp://a.test",
-        ] {
-            assert!(!OnlineConfig::new(bad, "x").url_allowed(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn a_run_goes_with_the_token_and_comes_back_as_the_handlers_result() {
-        let transport = Scripted::answering(vec![reply(
-            200,
-            json!({ "ok": true, "result": { "rank": 14, "of": 230 } }),
-        )]);
-        let mut online = Online::new(config(), &connected());
-        online.set_transport(transport.clone());
-        let ticket = online.submit("daily-challenge", &run()).unwrap();
-        assert!(online.is_pending(ticket));
-        assert_eq!(
-            wait(&mut online, ticket),
-            Ok(json!({ "rank": 14, "of": 230 }))
-        );
-        assert!(!online.is_pending(ticket));
-        let sent = transport.sent.lock().unwrap();
-        assert_eq!(
-            sent[0],
-            (
-                "https://example.test/api/games/g/runs?kind=daily-challenge".to_string(),
-                Some("t".repeat(32))
-            )
-        );
-    }
-
-    #[test]
-    fn nothing_is_sent_without_an_account_or_a_release() {
-        let mut online = Online::new(config(), &OnlineSettings::default());
-        assert_eq!(
-            online.submit("daily", &run()),
-            Err(OnlineError::NotConnected)
-        );
-        let mut online = Online::new(config(), &connected());
-        let mut dev = run();
-        dev.build = hearken_replay::BuildId::NONE;
-        assert_eq!(
-            online.submit("daily", &dev),
-            Err(OnlineError::NotOnlineBuild)
-        );
-        assert_eq!(online.submit("Daily", &run()), Err(OnlineError::BadKind));
-        assert_eq!(online.submit("a&b=c", &run()), Err(OnlineError::BadKind));
-        let mut none = Online::new(None, &connected());
-        assert_eq!(none.submit("daily", &run()), Err(OnlineError::NotOffered));
-        let insecure = Some(OnlineConfig::new("http://orinks.net", "orinks.net"));
-        assert!(!Online::new(insecure, &connected()).is_offered());
-    }
-
-    #[test]
-    fn a_signed_out_answer_disconnects_the_account() {
-        let transport = Scripted::answering(vec![reply(401, json!({ "error": "signed-out" }))]);
-        let mut online = Online::new(config(), &connected());
-        online.set_transport(transport);
-        let ticket = online.submit("daily", &run()).unwrap();
-        assert_eq!(wait(&mut online, ticket), Err(OnlineError::SignedOut));
-        assert!(!online.is_connected());
-        assert_eq!(online.saved(), OnlineSettings::default());
-    }
-
-    #[test]
-    fn refusals_carry_the_servers_words() {
-        let transport = Scripted::answering(vec![
-            reply(
-                422,
-                json!({ "error": "event-over", "message": "The festival has ended" }),
-            ),
-            reply(429, json!({ "error": "rate-limited" })),
-            reply(503, Value::Null),
-            Err("timed out".into()),
-        ]);
-        let mut online = Online::new(config(), &connected());
-        online.set_transport(transport);
-        let refusal = OnlineError::Refused {
-            code: "event-over".into(),
-            message: Some("The festival has ended".into()),
-        };
-        let refused = Err(refusal.clone());
-        let mut answers = Vec::new();
-        for _ in 0..4 {
-            let ticket = online.submit("event", &run()).unwrap();
-            answers.push(wait(&mut online, ticket));
-        }
-        assert_eq!(
-            answers,
-            [
-                refused.clone(),
-                Err(OnlineError::RateLimited),
-                Err(OnlineError::Unavailable),
-                Err(OnlineError::Offline)
-            ]
-        );
-        assert_eq!(refusal.spoken("example.test"), "The festival has ended.");
-    }
-
-    #[test]
-    fn connecting_keeps_the_token_once_the_code_is_entered() {
-        let transport = Scripted::answering(vec![
-            reply(
-                200,
-                json!({ "device_code": "d".repeat(64), "user_code": "ABCD-EF34",
-                        "verify_url": "https://example.test/activate", "interval": 2 }),
-            ),
-            reply(200, json!({ "status": "pending" })),
-            reply(
-                200,
-                json!({ "status": "ready", "token": "n".repeat(40), "name": "Bo\u{7}" }),
-            ),
-        ]);
-        let mut online = Online::new(config(), &OnlineSettings::default());
-        online.set_transport(transport);
-        online.connect();
-        let mut saw_code = false;
-        for _ in 0..1000 {
-            let changed = online.update();
-            if let Connect::Waiting { code, url } = online.connect_state() {
-                assert_eq!(
-                    (code.as_str(), url.as_str()),
-                    ("ABCD-EF34", "https://example.test/activate")
-                );
-                saw_code = true;
-            }
-            if changed {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(saw_code);
-        assert_eq!(
-            online.connect_state(),
-            &Connect::Connected { name: "Bo".into() }
-        );
-        assert_eq!(online.saved().token, Some(Secret("n".repeat(40))));
-        assert!(!format!("{:?}", online.saved()).contains(&"n".repeat(40)));
-    }
-
-    #[test]
-    fn a_start_hands_back_the_seed_to_play() {
-        let transport = Scripted::answering(vec![reply(
-            200,
-            json!({ "ok": true, "seed": "18446744073709551615", "context": { "seconds": 60 } }),
-        )]);
-        let mut online = Online::new(config(), &connected());
-        online.set_transport(transport.clone());
-        let ticket = online.start("daily").unwrap();
-        let plan = Plan::from_answer(&wait(&mut online, ticket).unwrap()).unwrap();
-        assert_eq!(plan.seed, u64::MAX);
-        assert_eq!(plan.context, json!({ "seconds": 60 }));
-        assert_eq!(
-            transport.sent.lock().unwrap()[0].0,
-            "https://example.test/api/games/g/start?kind=daily"
-        );
-        assert_eq!(Plan::from_answer(&json!({ "seed": 5 })), None);
-        assert_eq!(
-            Plan::from_answer(&json!({ "seed": "99999999999999999999" })),
-            None
-        );
-    }
-
-    #[test]
-    fn server_text_is_cleaned_before_it_is_spoken() {
-        assert_eq!(
-            clean_text("Mallory\u{202E}\u{200B}gnp.exe\nINFO fake log line", 64),
-            "Mallorygnp.exe INFO fake log line"
-        );
-        assert_eq!(clean_text("  a\u{2028}b  ", 10), "a b");
-        assert_eq!(
-            host_of("https://Orinks.net:443/activate"),
-            Some("orinks.net".into())
-        );
-        assert_eq!(host_of("https://evil.test@orinks.net/"), None);
-        assert_eq!(host_of("javascript:alert(1)"), None);
-    }
-
-    #[test]
-    fn a_code_page_elsewhere_is_not_spoken() {
-        let transport = Scripted::answering(vec![reply(
-            200,
-            json!({ "device_code": "d".repeat(64), "user_code": "ABCD-EF34",
-                    "verify_url": "https://evil.test/activate" }),
-        )]);
-        let mut online = Online::new(config(), &OnlineSettings::default());
-        online.set_transport(transport);
-        online.connect();
-        for _ in 0..200 {
-            online.update();
-            if let Connect::Waiting { url, .. } = online.connect_state() {
-                assert_eq!(url, "");
-                online.cancel_connect();
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        panic!("no code");
-    }
-
-    #[test]
-    fn codes_are_spelled_out() {
-        assert_eq!(spell_code("ABCD-EF34"), "A, B, C, D, then E, F, 3, 4");
-    }
-}
+use activation::{activate, clean_name, read_token};
+pub use activation::{clean_text, spell_code};

@@ -10,6 +10,9 @@ use crate::menu::{Label, Menu, MenuCore, MenuItem};
 use crate::screens::{BindingDevice, BindingsScreen};
 use crate::sound::UiSound;
 
+#[cfg(feature = "live")]
+mod live;
+
 /// A speech-rate step: five percent of the voice's range.
 const RATE_STEP: f64 = 0.05;
 /// The built-in voice's speech-rate step: one percent.
@@ -52,6 +55,23 @@ fn toggle_controller<G: Game>(ctx: &mut Ctx<G>) {
     ctx.controller.set_enabled(on);
 }
 
+/// Rumble on or off; turning it on gives a short buzz so the player feels
+/// it work.
+fn toggle_rumble<G: Game>(ctx: &mut Ctx<G>) {
+    let on = !ctx.settings.controller.rumble;
+    ctx.settings.controller.rumble = on;
+    ctx.controller.set_rumble(on);
+    if on {
+        ctx.rumble(crate::controller::rumble::Effect::blip());
+    }
+}
+
+fn toggle_haptics<G: Game>(ctx: &mut Ctx<G>) {
+    ctx.settings.touch.haptics = !ctx.settings.touch.haptics;
+    // A phone closes a game from the app switcher, with no way back out
+    // of Settings first.
+    ctx.save_settings();
+}
 fn toggle_discord<G: Game>(ctx: &mut Ctx<G>) {
     let on = !ctx.settings.discord.enabled;
     ctx.set_discord_status(on);
@@ -73,6 +93,12 @@ fn step_channel<G: Game>(ctx: &mut Ctx<G>, delta: i32) {
 fn toggle_update_check<G: Game>(ctx: &mut Ctx<G>) {
     let updates = &mut ctx.settings.updates;
     updates.check_at_start = !updates.check_at_start;
+}
+
+#[cfg(feature = "report")]
+fn toggle_crash_offer<G: Game>(ctx: &mut Ctx<G>) {
+    let reports = &mut ctx.settings.reports;
+    reports.ask_after_crash = !reports.ask_after_crash;
 }
 
 /// Whether the built-in voice is speaking or chosen.
@@ -110,6 +136,7 @@ fn step_speech_voice<G: Game>(ctx: &mut Ctx<G>, delta: i32) {
     };
     let n = voices.len() as i32 + 1;
     let next = (current as i32 + delta).rem_euclid(n) as usize;
+    let was_builtin = speech.self_voicing;
     if next == 0 {
         speech.self_voicing = false;
     } else {
@@ -117,6 +144,10 @@ fn step_speech_voice<G: Game>(ctx: &mut Ctx<G>, delta: i32) {
         speech.builtin_voice = voices[next - 1].to_string();
     }
     ctx.apply_speech_settings();
+    if ctx.settings.speech.self_voicing != was_builtin {
+        // Automatic follows the voice: English for the built-in one.
+        ctx.apply_language();
+    }
 }
 
 fn step_speech_volume<G: Game>(ctx: &mut Ctx<G>, delta: i32) {
@@ -174,12 +205,46 @@ fn toggle_row<G: Game>(s: &mut SettingsScreen<G>, ctx: &mut Ctx<G>, f: impl FnOn
     s.speak_current(ctx);
 }
 
+/// The built-in rows' categories, used when [`Game::settings_categories`]
+/// is on.
+pub mod categories {
+    pub const SPEECH: &str = "Speech";
+    pub const SOUND: &str = "Sound";
+    pub const DISPLAY: &str = "Display";
+    pub const CONTROLS: &str = "Controls";
+    pub const ONLINE: &str = "Online";
+    pub const UPDATES: &str = "Updates";
+}
+
+/// The category of a built-in row, by its id.
+fn builtin_category(id: &str) -> Option<&'static str> {
+    use categories::*;
+    Some(match id {
+        "language" | "speech_rate" | "speech_voice" | "speech_volume" | "verbosity"
+        | "menu_positions" => SPEECH,
+        "duck" => SOUND,
+        _ if id.starts_with("volume.") => SOUND,
+        "display" | "display_text" | "display_motion" | "display_contrast" => DISPLAY,
+        "keyboard" | "controller_buttons" | "controller_keys" | "touch_gestures" | "controller"
+        | "rumble" | "haptics" => CONTROLS,
+        "discord" | "online" | "chat" | "live_volume" | "online_notices" | "show_me" | "mutes" => {
+            ONLINE
+        }
+        "updates" | "update_channel" | "update_at_start" => UPDATES,
+        _ => return None,
+    })
+}
+
 /// One row of the Settings screen, tagged with a stable id so a game's
 /// [`Game::settings_rows`] can find, reorder, drop or add to the built-in
 /// rows.
 pub struct SettingsRow<G: Game> {
     pub id: String,
     pub item: MenuItem<SettingsScreen<G>, G>,
+    /// The category this row is listed under when the game turns on
+    /// [`Game::settings_categories`]. A row with none stays on the first
+    /// Settings screen, between the categories.
+    pub category: Option<String>,
 }
 
 impl<G: Game> SettingsRow<G> {
@@ -187,7 +252,15 @@ impl<G: Game> SettingsRow<G> {
         SettingsRow {
             id: id.into(),
             item,
+            category: None,
         }
+    }
+
+    /// Lists the row under `category`, such as `"Sound"` (see
+    /// [`Game::settings_categories`]).
+    pub fn in_category(mut self, category: impl Into<String>) -> Self {
+        self.category = Some(category.into());
+        self
     }
 
     /// Left and Right read back `value` alone (computed after the change,
@@ -204,6 +277,9 @@ impl<G: Game> SettingsRow<G> {
 
 pub struct SettingsScreen<G: Game> {
     menu: MenuCore<Self, G>,
+    /// The one category this screen lists, or `None` for the first
+    /// Settings screen (see [`Game::settings_categories`]).
+    category: Option<String>,
     /// The id of each row in `menu.items`, in the same order, read back by
     /// `speak_adjusted` to find the speech-rate row without assuming it is
     /// first: a game's `settings_rows` may have moved it.
@@ -216,8 +292,61 @@ impl<G: Game> SettingsScreen<G> {
             menu: MenuCore::new("Settings").with_intro_help(
                 "Up and Down move, Left and Right change the setting, Escape saves and goes back.",
             ),
+            category: None,
             row_ids: Vec::new(),
         }
+    }
+
+    /// One category's rows, titled with its name, such as `"Sound"`.
+    /// Settings opens these itself when [`Game::settings_categories`] is on.
+    pub fn category(name: impl Into<String>) -> Self {
+        let name = name.into();
+        SettingsScreen {
+            menu: MenuCore::new(name.clone()).with_intro_help(
+                "Up and Down move, Left and Right change the setting, Escape goes back.",
+            ),
+            category: Some(name),
+            row_ids: Vec::new(),
+        }
+    }
+
+    /// The category this screen lists, if it lists one.
+    pub fn category_name(&self) -> Option<&str> {
+        self.category.as_deref()
+    }
+
+    /// Sorts the rows for this screen when the game uses categories. A
+    /// category screen keeps its own rows. The first screen keeps rows with
+    /// no category where they are and puts one row in place of each
+    /// category, where its first row was.
+    fn sorted(&self, rows: Vec<SettingsRow<G>>) -> Vec<SettingsRow<G>> {
+        if let Some(name) = &self.category {
+            return rows
+                .into_iter()
+                .filter(|r| r.category.as_ref() == Some(name))
+                .collect();
+        }
+        let mut out: Vec<SettingsRow<G>> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        for row in rows {
+            let Some(name) = row.category else {
+                out.push(row);
+                continue;
+            };
+            if seen.contains(&name) {
+                continue;
+            }
+            seen.push(name.clone());
+            let open = name.clone();
+            out.push(SettingsRow::new(
+                format!("category.{name}"),
+                MenuItem::new(name.clone(), move |_s: &mut Self, ctx: &mut Ctx<G>| {
+                    ctx.push(SettingsScreen::<G>::category(open.clone()))
+                })
+                .help(format!("{name} settings.")),
+            ));
+        }
+        out
     }
 }
 
@@ -526,6 +655,26 @@ impl<G: Game> Menu for SettingsScreen<G> {
             ));
         }
         rows.push(SettingsRow::new(
+            "controller_keys",
+            MenuItem::new("Controller keys", |_s: &mut Self, ctx: &mut Ctx<G>| {
+                ctx.push(crate::screens::PadKeysScreen::<G>::new())
+            })
+            .help("Put keyboard keys on free controller buttons, sticks and triggers."),
+        ));
+        if (crate::platform::MOBILE || ctx.uses_touch())
+            && actions
+                .iter()
+                .any(|action| !action.default_gestures().is_empty())
+        {
+            rows.push(SettingsRow::new(
+                "touch_gestures",
+                MenuItem::new("Touch gestures", |_s: &mut Self, ctx: &mut Ctx<G>| {
+                    ctx.push(BindingsScreen::<G>::new(BindingDevice::Touch))
+                })
+                .help("Move any control to another touch gesture."),
+            ));
+        }
+        rows.push(SettingsRow::new(
             "controller",
             MenuItem::new(
                 Label::dynamic(|_s: &Self, ctx: &Ctx<G>| {
@@ -537,6 +686,36 @@ impl<G: Game> Menu for SettingsScreen<G> {
             .help("Whether the game listens to a game controller. Enter, Left or Right changes it.")
             .adjustable(|_s: &mut Self, ctx: &mut Ctx<G>, _delta| toggle_controller(ctx)),
         ));
+        rows.push(SettingsRow::new(
+            "rumble",
+            MenuItem::new(
+                Label::dynamic(|_s: &Self, ctx: &Ctx<G>| {
+                    let on = ctx.settings.controller.rumble;
+                    format!("Rumble: {}", if on { "on" } else { "off" })
+                }),
+                |s: &mut Self, ctx: &mut Ctx<G>| toggle_row(s, ctx, toggle_rumble),
+            )
+            .help("Whether the controller rumbles. Enter, Left or Right changes it.")
+            .adjustable(|_s: &mut Self, ctx: &mut Ctx<G>, _delta| toggle_rumble(ctx)),
+        ));
+
+        if crate::platform::MOBILE {
+            rows.push(SettingsRow::new(
+                "haptics",
+                MenuItem::new(
+                    Label::dynamic(|_s: &Self, ctx: &Ctx<G>| {
+                        let on = ctx.settings.touch.haptics;
+                        format!("Haptics: {}", if on { "on" } else { "off" })
+                    }),
+                    |s: &mut Self, ctx: &mut Ctx<G>| toggle_row(s, ctx, toggle_haptics),
+                )
+                .help(
+                    "Whether the phone taps back when a gesture lands. \
+                     Enter, Left or Right changes it.",
+                )
+                .adjustable(|_s: &mut Self, ctx: &mut Ctx<G>, _delta| toggle_haptics(ctx)),
+            ));
+        }
 
         if ctx.discord.is_offered() {
             rows.push(SettingsRow::new(
@@ -567,6 +746,9 @@ impl<G: Game> Menu for SettingsScreen<G> {
                             .player_name()
                             .filter(|_| ctx.online.is_connected())
                         {
+                            Some(name) if ctx.online.is_guest() => {
+                                format!("Online account: guest {name}")
+                            }
                             Some(name) => format!("Online account: {name}"),
                             None => "Online account: not connected".to_string(),
                         }
@@ -577,10 +759,102 @@ impl<G: Game> Menu for SettingsScreen<G> {
                 )
                 .help(Label::dynamic(|_s: &Self, ctx: &Ctx<G>| {
                     format!(
-                        "Connect an account on {} to send your runs there, or disconnect it.",
+                        "{} an account on {} to send your runs there, or disconnect it.",
+                        if ctx.online.offers_guests() {
+                            "Play as a guest or connect"
+                        } else {
+                            "Connect"
+                        },
                         ctx.online.site()
                     )
                 })),
+            ));
+        }
+
+        #[cfg(feature = "online")]
+        if ctx.rooms.is_offered() && G::lobby_open(ctx) && G::chat().is_some() {
+            fn step_chat<G: Game>(ctx: &mut Ctx<G>, delta: i32) {
+                ctx.settings.online.chat = ctx.settings.online.chat.stepped(delta);
+                ctx.save_settings();
+            }
+            rows.push(SettingsRow::new(
+                "chat",
+                MenuItem::new(
+                    Label::dynamic(|_s: &Self, ctx: &Ctx<G>| {
+                        format!("Chat: {}", ctx.settings.online.chat.spoken())
+                    }),
+                    |s: &mut Self, ctx: &mut Ctx<G>| toggle_row(s, ctx, |ctx| step_chat(ctx, 1)),
+                )
+                .help(
+                    "How other players' lines reach you in a game: every line as it comes, a sound \
+                     for each, or nothing. Reading the chat back works either way. Enter, Left or \
+                     Right changes it.",
+                )
+                .adjustable(|_s: &mut Self, ctx: &mut Ctx<G>, delta| step_chat(ctx, delta)),
+            ));
+        }
+
+        #[cfg(feature = "live")]
+        if ctx.online.is_offered() && G::live_voice_chat() {
+            rows.push(Self::voice_volume_row());
+        }
+
+        #[cfg(feature = "online")]
+        if ctx.rooms.is_offered() && G::lobby_open(ctx) && G::lobby().is_some() {
+            fn step_notices<G: Game>(ctx: &mut Ctx<G>, delta: i32) {
+                ctx.settings.online.notices = ctx.settings.online.notices.stepped(delta);
+                ctx.save_settings();
+            }
+            fn step_show<G: Game>(ctx: &mut Ctx<G>, delta: i32) {
+                ctx.settings.online.show = ctx.settings.online.show.stepped(delta);
+                ctx.save_settings();
+            }
+            rows.push(SettingsRow::new(
+                "online_notices",
+                MenuItem::new(
+                    Label::dynamic(|_s: &Self, ctx: &Ctx<G>| {
+                        format!("Online notices: {}", ctx.settings.online.notices.spoken())
+                    }),
+                    |s: &mut Self, ctx: &mut Ctx<G>| toggle_row(s, ctx, |ctx| step_notices(ctx, 1)),
+                )
+                .help(format!(
+                    "Which online news reaches you in a game: all of it, only your games and \
+                     friends, or none. {} lists everything either way. Enter, Left or Right \
+                     changes it.",
+                    crate::lobby::lobby_title::<G>()
+                ))
+                .adjustable(|_s: &mut Self, ctx: &mut Ctx<G>, delta| step_notices(ctx, delta)),
+            ));
+            rows.push(SettingsRow::new(
+                "show_me",
+                MenuItem::new(
+                    Label::dynamic(|_s: &Self, ctx: &Ctx<G>| {
+                        format!("Show me as here: {}", ctx.settings.online.show.spoken())
+                    }),
+                    |s: &mut Self, ctx: &mut Ctx<G>| toggle_row(s, ctx, |ctx| step_show(ctx, 1)),
+                )
+                .help(
+                    "Who sees you in Who's here: everyone, only the players you added as friends, \
+                     or nobody. Invites still reach you. Enter, Left or Right changes it.",
+                )
+                .adjustable(|_s: &mut Self, ctx: &mut Ctx<G>, delta| step_show(ctx, delta)),
+            ));
+        }
+
+        #[cfg(feature = "online")]
+        if ctx.rooms.is_offered()
+            && G::lobby_open(ctx)
+            && (G::chat().is_some() || G::lobby().is_some())
+        {
+            rows.push(SettingsRow::new(
+                "mutes",
+                MenuItem::new(
+                    "Blocked and muted players",
+                    |_s: &mut Self, ctx: &mut Ctx<G>| {
+                        ctx.push(crate::screens::MutesScreen::<G>::new())
+                    },
+                )
+                .help("The players you blocked or muted. Choose one to unblock or unmute them."),
             ));
         }
 
@@ -653,7 +927,54 @@ impl<G: Game> Menu for SettingsScreen<G> {
             }
         }
 
-        let rows = G::settings_rows(&*ctx, rows);
+        #[cfg(feature = "report")]
+        if ctx.reports.is_offered() {
+            rows.push(SettingsRow::new(
+                "report",
+                MenuItem::new("Report a problem", |_s: &mut Self, ctx: &mut Ctx<G>| {
+                    crate::reports::open_report_screen(ctx)
+                })
+                .help(
+                    "Describe a problem and send it to the game's maker, with the game log \
+                     if you choose.",
+                ),
+            ));
+            if ctx.reports.config().is_some_and(|c| c.offer_after_crash) {
+                rows.push(SettingsRow::new(
+                    "report_after_crash",
+                    MenuItem::new(
+                        Label::dynamic(|_s: &Self, ctx: &Ctx<G>| {
+                            format!(
+                                "Ask to report a problem after a crash: {}",
+                                if ctx.settings.reports.ask_after_crash {
+                                    "on"
+                                } else {
+                                    "off"
+                                }
+                            )
+                        }),
+                        |s: &mut Self, ctx: &mut Ctx<G>| toggle_row(s, ctx, toggle_crash_offer),
+                    )
+                    .help(
+                        "Whether the game offers to send a report when its last run closed \
+                         unexpectedly. Enter, Left or Right changes it.",
+                    )
+                    .adjustable(|_s: &mut Self, ctx: &mut Ctx<G>, _delta| toggle_crash_offer(ctx)),
+                ));
+            }
+        }
+
+        let rows: Vec<SettingsRow<G>> = rows
+            .into_iter()
+            .map(|row| match builtin_category(&row.id) {
+                Some(c) => row.in_category(c),
+                None => row,
+            })
+            .collect();
+        let mut rows = G::settings_rows(&*ctx, rows);
+        if G::settings_categories() {
+            rows = self.sorted(rows);
+        }
         self.row_ids = rows.iter().map(|r| r.id.clone()).collect();
         rows.into_iter().map(|r| r.item).collect()
     }

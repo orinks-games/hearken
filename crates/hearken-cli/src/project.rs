@@ -5,6 +5,7 @@
 //! [package.metadata.hearken]
 //! portable = true                                  # saves beside the game
 //! pack = true                                      # sounds in an encrypted sounds.pak
+//! pack-by-folder = true                           # desktop updates can reuse unmodified folders
 //! seal = true                                      # data written through ctx.vault is sealed
 //! seal-id = "k1:3f9a0c2e7b14d685"                  # the seal key's ID, checked by release
 //! update = true                                    # releases sign an update manifest
@@ -15,6 +16,16 @@
 //! app-name = "My Game"                             # the Mac app's name
 //! bundle-id = "com.example.my-game"                # the Mac app's ID
 //! icon = "icon.png"                                # the Mac app's icon (.png or .icns)
+//! prepare = "tools/prepare.py"                     # run before every build (see `prepare`)
+//!
+//! [package.metadata.hearken.ios]                   # `hearken release --ios`; every key optional
+//! bundle-id = "com.example.my-game"                # when the phone app's differs
+//! app-name = "My Game"                             # when the name under the icon differs
+//! icon = "icon-ios.png"                            # 1024 px square .png, no transparency
+//! orientations = ["portrait", "landscape"]         # the default; also upside-down, landscape-left, landscape-right
+//! min-ios = "15.0"                                 # the default
+//! features = ["online"]                            # Cargo features for the phone, in place of the defaults
+//! game-center = true                               # verify the Game Center entitlement when signing
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -39,6 +50,8 @@ pub struct Project {
     /// Whether a release ships the `sounds` folder as an encrypted
     /// `sounds.pak` instead of loose files.
     pub pack: bool,
+    /// Split the desktop pack by top-level sound folder for incremental updates.
+    pub pack_by_folder: bool,
     /// Whether a release seals the game's data files (see `seal_key`).
     pub seal: bool,
     /// The committed ID of the game's seal key, which a release must match.
@@ -60,6 +73,50 @@ pub struct Project {
     /// The Mac app's icon, relative to `dir`: a `.png` (1024 pixels square
     /// is best) or an `.icns`.
     pub icon: Option<String>,
+    /// What `hearken release --ios` reads besides the above.
+    pub ios: Ios,
+    /// The game's own step before every build: a script and its
+    /// arguments, relative to `dir` (see `prepare`).
+    pub prepare: Vec<String>,
+}
+
+/// `[package.metadata.hearken.ios]`: the iPhone and iPad app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ios {
+    /// `bundle-id`: the app's bundle identifier, when it differs from the
+    /// Mac app's.
+    pub bundle_id: Option<String>,
+    /// `app-name`: the name under the icon, when it differs.
+    pub app_name: Option<String>,
+    /// `icon`: a `.png`, 1024 pixels square with no transparency, when the
+    /// Mac app's icon is not one.
+    pub icon: Option<String>,
+    /// `orientations`: the ways the screen may turn, any of `portrait`,
+    /// `upside-down`, `landscape`, `landscape-left` and `landscape-right`.
+    pub orientations: Vec<String>,
+    /// `min-ios`: the oldest iOS the app runs on.
+    pub min_ios: String,
+    /// `features`: the Cargo features the phone build turns on, in place
+    /// of the package's defaults. Unset: the defaults, without the agent
+    /// server.
+    pub features: Option<Vec<String>>,
+    /// `game-center`: require the `com.apple.developer.game-center`
+    /// entitlement on signed device builds.
+    pub game_center: bool,
+}
+
+impl Default for Ios {
+    fn default() -> Self {
+        Ios {
+            bundle_id: None,
+            app_name: None,
+            icon: None,
+            orientations: vec!["portrait".into(), "landscape".into()],
+            min_ios: "15.0".into(),
+            features: None,
+            game_center: false,
+        }
+    }
 }
 
 /// Whether `id` is a valid bundle identifier: dot-separated parts of
@@ -87,25 +144,41 @@ pub struct Rules {
     pub lib: String,
 }
 
+/// What Cargo says about the workspace at `dir`.
+fn metadata(dir: &Path) -> Result<Value, String> {
+    let out = Command::new("cargo")
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .current_dir(dir)
+        .output()
+        .map_err(|e| format!("Could not run cargo: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{} is not a Cargo workspace: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("Could not read cargo metadata: {e}"))
+}
+
+/// The names of every package in the workspace at `dir`, sorted.
+pub fn package_names(dir: &Path) -> Result<Vec<String>, String> {
+    let meta = metadata(dir)?;
+    let mut names: Vec<String> = meta["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["name"].as_str().map(String::from))
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
 impl Project {
     /// The game in the workspace at `dir`: the package named `package`, or
     /// else the one with a `[package.metadata.hearken]` table.
     pub fn load(dir: &Path, package: Option<&str>) -> Result<Project, String> {
-        let out = Command::new("cargo")
-            .args(["metadata", "--format-version", "1", "--no-deps"])
-            .current_dir(dir)
-            .output()
-            .map_err(|e| format!("Could not run cargo: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "{} is not a Cargo workspace: {}",
-                dir.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        let meta: Value = serde_json::from_slice(&out.stdout)
-            .map_err(|e| format!("Could not read cargo metadata: {e}"))?;
-        Project::from_metadata(&meta, package)
+        Project::from_metadata(&metadata(dir)?, package)
     }
 
     fn from_metadata(meta: &Value, package: Option<&str>) -> Result<Project, String> {
@@ -181,10 +254,69 @@ impl Project {
             }
             None => format!("io.hearken.{}", bundle_part(&name)),
         };
+        let phone = &hearken["ios"];
+        let mut ios = Ios::default();
+        match phone["bundle-id"].as_str() {
+            Some(id) if is_bundle_id(id) => ios.bundle_id = Some(id.to_string()),
+            Some(id) => {
+                return Err(format!(
+                    "ios.bundle-id {id:?} may hold only letters, digits, dots and hyphens."
+                ))
+            }
+            None => {}
+        }
+        ios.app_name = phone["app-name"].as_str().map(String::from);
+        ios.icon = phone["icon"].as_str().map(String::from);
+        if phone.get("orientations").is_some() {
+            ios.orientations = strings(&phone["orientations"]);
+            if let Some(bad) = ios
+                .orientations
+                .iter()
+                .find(|name| !crate::ios::is_orientation(name))
+            {
+                return Err(format!(
+                    "ios.orientations: {bad:?} is not one of portrait, upside-down, landscape, \
+                     landscape-left, landscape-right."
+                ));
+            }
+            if ios.orientations.is_empty() {
+                return Err("ios.orientations names no orientation.".into());
+            }
+        }
+        if let Some(min) = phone["min-ios"].as_str() {
+            ios.min_ios = min.to_string();
+        }
+        if phone.get("features").is_some() {
+            ios.features = Some(strings(&phone["features"]));
+        }
+        if let Some(gc) = phone["game-center"].as_bool() {
+            ios.game_center = gc;
+        }
+        let prepare = match hearken.get("prepare") {
+            None => Vec::new(),
+            Some(Value::String(script)) if !script.is_empty() => vec![script.clone()],
+            Some(list @ Value::Array(_)) if !strings(list).is_empty() => strings(list),
+            Some(_) => {
+                return Err(
+                    "`prepare` names a script, as a string or a list of the script and its \
+                     arguments."
+                        .into(),
+                )
+            }
+        };
         let dir = PathBuf::from(meta["workspace_root"].as_str().unwrap_or("."));
         let target_dir = meta["target_directory"]
             .as_str()
             .map_or_else(|| dir.join("target"), PathBuf::from);
+        let pack = hearken["pack"].as_bool().unwrap_or(false);
+        let pack_by_folder = match hearken.get("pack-by-folder") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            _ => return Err("Set pack-by-folder to true or false.".into()),
+        };
+        if pack_by_folder && !pack {
+            return Err("pack-by-folder requires pack = true.".into());
+        }
         Ok(Project {
             dir,
             target_dir,
@@ -192,7 +324,8 @@ impl Project {
             version: pkg["version"].as_str().unwrap_or("0.0.0").to_string(),
             default_features: strings(&pkg["features"]["default"]),
             portable: hearken["portable"].as_bool().unwrap_or(false),
-            pack: hearken["pack"].as_bool().unwrap_or(false),
+            pack,
+            pack_by_folder,
             seal: hearken["seal"].as_bool().unwrap_or(false),
             seal_id: hearken["seal-id"].as_str().map(String::from),
             update: hearken["update"].as_bool().unwrap_or(false),
@@ -204,6 +337,8 @@ impl Project {
                 .map_or_else(|| name.clone(), String::from),
             bundle_id,
             icon: hearken["icon"].as_str().map(String::from),
+            ios,
+            prepare,
             package: name,
         })
     }
@@ -220,6 +355,7 @@ impl Project {
             default_features: Vec::new(),
             portable: false,
             pack: false,
+            pack_by_folder: false,
             seal: false,
             seal_id: None,
             update: false,
@@ -229,6 +365,8 @@ impl Project {
             app_name: package.into(),
             bundle_id: format!("io.hearken.{package}"),
             icon: None,
+            ios: Ios::default(),
+            prepare: Vec::new(),
         }
     }
 
@@ -284,6 +422,12 @@ impl Project {
             .join(format!("{}{}", self.bin, std::env::consts::EXE_SUFFIX))
     }
 
+    /// Runs the game's prepare step for `command` (`play` or `release`)
+    /// building for `target`; see `prepare`.
+    pub fn prepare(&self, command: &str, target: &str) -> Result<(), String> {
+        crate::prepare::run(&self.dir, &self.prepare, command, target)
+    }
+
     /// Builds the game; `dev` keeps the agent server.
     pub fn build(&self, dev: bool) -> Result<(), String> {
         self.build_with(dev, &[])
@@ -291,10 +435,37 @@ impl Project {
 
     /// Builds the game with `env` set for Cargo.
     pub fn build_with(&self, dev: bool, env: &[(&str, &str)]) -> Result<(), String> {
+        self.cargo(&self.build_args(dev), env)
+    }
+
+    /// Builds the debug program with the agent server in, whatever features
+    /// the game names, and says where it is.
+    pub fn build_playtest(&self) -> Result<PathBuf, String> {
+        let feature = format!("hearken/{AGENT_SERVER}");
+        let args = [
+            "build",
+            "-p",
+            &self.package,
+            "--bin",
+            &self.bin,
+            "--features",
+            &feature,
+        ]
+        .map(String::from);
+        self.cargo(&args, &[])?;
+        Ok(self.target_dir.join("debug").join(format!(
+            "{}{}",
+            self.bin,
+            std::env::consts::EXE_SUFFIX
+        )))
+    }
+
+    fn cargo(&self, args: &[String], env: &[(&str, &str)]) -> Result<(), String> {
         println!("Building {}...", self.package);
-        let built = Command::new("cargo")
-            .args(self.build_args(dev))
-            .envs(crate::doctor::build_env())
+        let mut cargo = Command::new("cargo");
+        crate::doctor::prepare_build_cli(&mut cargo);
+        let built = cargo
+            .args(args)
             .envs(env.iter().copied())
             .current_dir(&self.dir)
             .status()
@@ -413,6 +584,23 @@ mod tests {
     }
 
     #[test]
+    fn reusable_sound_folders_are_opt_in_and_require_packing() {
+        let parse = |metadata| Project::from_metadata(&game(Value::Null, metadata), None);
+        assert!(
+            !parse(serde_json::json!({"pack":true}))
+                .unwrap()
+                .pack_by_folder
+        );
+        assert!(
+            parse(serde_json::json!({"pack":true,"pack-by-folder":true}))
+                .unwrap()
+                .pack_by_folder
+        );
+        assert!(parse(serde_json::json!({"pack-by-folder":true})).is_err());
+        assert!(parse(serde_json::json!({"pack":true,"pack-by-folder":"yes"})).is_err());
+    }
+
+    #[test]
     fn reads_the_mac_app_settings() {
         let meta = game(
             serde_json::json!({}),
@@ -474,6 +662,21 @@ mod tests {
         let p = Project::from_metadata(&game(serde_json::json!({}), hearken), None).unwrap();
         assert!(p.update);
         assert_eq!(p.update_key.as_deref(), Some("ed25519:00"));
+    }
+
+    #[test]
+    fn reads_the_prepare_step() {
+        let none =
+            Project::from_metadata(&game(serde_json::json!({}), serde_json::json!({})), None);
+        assert!(none.unwrap().prepare.is_empty());
+        let one = serde_json::json!({ "prepare": "tools/prepare.py" });
+        let p = Project::from_metadata(&game(serde_json::json!({}), one), None).unwrap();
+        assert_eq!(p.prepare, vec!["tools/prepare.py"]);
+        let list = serde_json::json!({ "prepare": ["tools/prep.sh", "--quiet"] });
+        let p = Project::from_metadata(&game(serde_json::json!({}), list), None).unwrap();
+        assert_eq!(p.prepare, vec!["tools/prep.sh", "--quiet"]);
+        let bad = serde_json::json!({ "prepare": 3 });
+        assert!(Project::from_metadata(&game(serde_json::json!({}), bad), None).is_err());
     }
 
     #[test]

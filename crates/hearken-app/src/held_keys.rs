@@ -95,6 +95,11 @@ pub const REPEAT_EARLY_TOLERANCE_MS: u64 = 60;
 pub const BRIDGE_MS: u64 = 1500;
 pub const BRIDGE_TOTAL_MS: u64 = 4000;
 
+/// Minimum quiet gap after a hardware key release during which trailing
+/// synthetic press-and-release pairs (such as JAWS's queued default arrow
+/// scripts draining after a long hold) are suppressed from restarting a hold.
+pub const BACKLOG_DRAIN_MS: u64 = 1000;
+
 /// The learned repeat spacing is the largest of this many recent spacings,
 /// so one slow script run widens the window at once and a run of quick ones
 /// narrows it again only once it has aged out.
@@ -177,6 +182,14 @@ pub struct HeldKeys {
     /// A screen reader that re-sends the arrows (JAWS) is the voice: another
     /// key's press then keeps an established arrow hold alive.
     bridge: bool,
+    /// Keys confirmed down by a physical hardware keyboard (Windows Raw Input
+    /// with a non-null device handle), bypassing screen-reader hooks.
+    hardware_held: HashSet<Key>,
+    /// Sliding deadlines after a physical hardware key release: trailing
+    /// synthetic pairs arriving before the deadline extend it and are ignored
+    /// instead of restarting a pulse, so a queued screen-reader backlog after
+    /// a long hold cannot keep a pedal pressed.
+    suppress_synthetic_until: HashMap<Key, u64>,
 }
 
 impl Default for HeldKeys {
@@ -206,6 +219,8 @@ impl HeldKeys {
             last_pair_synthetic: HashSet::new(),
             spacings: Vec::new(),
             bridge: false,
+            hardware_held: HashSet::new(),
+            suppress_synthetic_until: HashMap::new(),
         }
     }
 
@@ -218,7 +233,7 @@ impl HeldKeys {
 
     /// Physically down, or held by a live pulse from a re-injected train.
     pub fn is_pressed(&self, key: Key) -> bool {
-        self.held.contains(&key) || self.pulsed(key)
+        self.held.contains(&key) || self.hardware_held.contains(&key) || self.pulsed(key)
     }
 
     /// Held only by a pulse, not by SDL's own key state.
@@ -230,7 +245,7 @@ impl HeldKeys {
 
     /// Down in the keyboard's own key state, pulses ignored.
     pub fn physically_down(&self, key: Key) -> bool {
-        self.held.contains(&key)
+        self.held.contains(&key) || self.hardware_held.contains(&key)
     }
 
     pub fn mods(&self) -> Mods {
@@ -304,14 +319,63 @@ impl HeldKeys {
     }
 
     pub fn press(&mut self, key: Key, mods: Mods) {
-        let was_held = !self.held.insert(key);
         self.mods = mods;
+        if self.frame > 0
+            && !self.hardware_held.contains(&key)
+            && self
+                .suppress_synthetic_until
+                .get(&key)
+                .is_some_and(|&until| until > self.now_ms)
+        {
+            self.suppress_synthetic_until
+                .insert(key, self.now_ms + self.backlog_drain_ms());
+            return;
+        }
+        let was_held = !self.held.insert(key);
         if self.frame > 0 {
             if self.bridge && !was_held {
                 self.bridge_interrupted_holds(key);
             }
             self.pulse_press(key, was_held);
         }
+    }
+
+    /// Record a key press directly from a physical hardware keyboard
+    /// (bypassing screen-reader hooks, e.g. Windows Raw Input).
+    pub fn physical_press(&mut self, key: Key) {
+        self.suppress_synthetic_until.remove(&key);
+        self.hardware_held.insert(key);
+    }
+
+    /// Record a key release directly from a physical hardware keyboard.
+    /// Immediately ends any live hold or pulse for `key` and opens a sliding
+    /// window that drops trailing synthetic pairs from a queued screen-reader
+    /// repeat backlog until the backlog drains or the key is pressed again.
+    pub fn physical_release(&mut self, key: Key) {
+        self.hardware_held.remove(&key);
+        self.held.remove(&key);
+        self.pulse_until.remove(&key);
+        self.train_start.remove(&key);
+        self.train_repeats.remove(&key);
+        self.pair_frame.remove(&key);
+        self.last_pair_synthetic.remove(&key);
+        if self.frame > 0 {
+            self.suppress_synthetic_until
+                .insert(key, self.now_ms + self.backlog_drain_ms());
+        }
+    }
+
+    /// Drop any key in the event-driven `held` set that the windowing layer's
+    /// live keyboard state says is no longer down. Leaves pulses and hardware
+    /// holds untouched so screen-reader holds are unaffected.
+    pub fn reconcile_held(&mut self, is_down: impl Fn(Key) -> bool) {
+        self.held.retain(|&key| is_down(key));
+    }
+
+    fn backlog_drain_ms(&self) -> u64 {
+        self.fresh_pulse_ms()
+            .max(self.repeat_pulse_ms())
+            .max(BACKLOG_DRAIN_MS)
     }
 
     /// `key` was just pressed: any other arrow whose re-sent hold is
@@ -356,6 +420,8 @@ impl HeldKeys {
     /// Forget everything held, physical and pulsed.
     pub fn clear(&mut self) {
         self.held.clear();
+        self.hardware_held.clear();
+        self.suppress_synthetic_until.clear();
         self.mods = Mods::NONE;
         self.clear_pulses();
     }
@@ -794,5 +860,79 @@ mod tests {
         let keys = HeldKeys::with_timing(1000, 400);
         assert_eq!(keys.fresh_pulse_ms(), 1000 + FRESH_GRACE_MS);
         assert_eq!(keys.repeat_pulse_ms(), keys.fresh_pulse_ms()); // nothing learned yet
+    }
+
+    #[test]
+    fn physical_release_ends_long_jaws_hold_and_suppresses_queued_backlog() {
+        let mut sim = Sim::new();
+        sim.keys.set_bridge(true);
+        sim.keys.physical_press(Key::Up);
+        // Simulate a 10-second hold while JAWS re-injects synthetic pairs.
+        let held_readings =
+            sim.screen_reader_hold(Key::Up, 10.0, JAWS_FIRST_REPEAT_MS, &JAWS_SPACINGS_MS);
+        assert!(held_readings.iter().all(|&held| held));
+
+        // Finger lifts from the physical keyboard.
+        sim.keys.physical_release(Key::Up);
+        assert!(!sim.keys.is_pressed(Key::Up));
+
+        // JAWS keeps draining its queued synthetic Up pairs every ~250 ms for
+        // another 15 seconds: none of them may restart acceleration.
+        let drain_readings =
+            sim.screen_reader_hold(Key::Up, 15.0, JAWS_SPACINGS_MS[0], &JAWS_SPACINGS_MS);
+        assert!(
+            drain_readings.iter().all(|&held| !held),
+            "queued JAWS backlog restarted a released Up hold"
+        );
+
+        // Once the backlog has been quiet past the drain window, synthetic
+        // input (e.g. a virtual or Braille keyboard) works again.
+        let quiet_start = sim.now_ms;
+        while sim.now_ms - quiet_start <= BACKLOG_DRAIN_MS + 100 {
+            sim.frame();
+        }
+        sim.pair(Key::Up);
+        assert!(sim.keys.is_pressed(Key::Up));
+    }
+
+    #[test]
+    fn physical_repress_during_jaws_backlog_drain_accelerates_immediately() {
+        let mut sim = Sim::new();
+        sim.keys.set_bridge(true);
+        sim.keys.physical_press(Key::Up);
+        sim.screen_reader_hold(Key::Up, 4.0, JAWS_FIRST_REPEAT_MS, &JAWS_SPACINGS_MS);
+
+        sim.keys.physical_release(Key::Up);
+        assert!(!sim.keys.is_pressed(Key::Up));
+
+        // A couple of queued synthetic pairs are dropped...
+        sim.screen_reader_hold(Key::Up, 0.8, JAWS_SPACINGS_MS[0], &JAWS_SPACINGS_MS);
+        assert!(!sim.keys.is_pressed(Key::Up));
+
+        // ...then the player presses physical Up again while JAWS is still draining.
+        sim.keys.physical_press(Key::Up);
+        assert!(sim.keys.is_pressed(Key::Up));
+        sim.frame();
+        assert!(sim.keys.is_pressed(Key::Up));
+
+        sim.keys.physical_release(Key::Up);
+        assert!(!sim.keys.is_pressed(Key::Up));
+    }
+
+    #[test]
+    fn reconcile_held_clears_stuck_key_without_disturbing_pulses() {
+        let mut sim = Sim::new();
+        // Key::Up was pressed physically and its KeyUp was lost.
+        sim.keys.press(Key::Up, Mods::NONE);
+        sim.frame();
+        // Key::Left is held via a synthetic JAWS pulse.
+        sim.pair(Key::Left);
+        assert!(sim.keys.physically_down(Key::Up));
+        assert!(sim.keys.pulsed(Key::Left));
+
+        // SDL reports no keys physically down.
+        sim.keys.reconcile_held(|_| false);
+        assert!(!sim.keys.physically_down(Key::Up));
+        assert!(sim.keys.is_pressed(Key::Left));
     }
 }

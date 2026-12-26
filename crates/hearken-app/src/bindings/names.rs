@@ -178,6 +178,32 @@ const PAD: &[(ControllerButton, &str, &str)] = &[
         "rstick_right",
         "right stick right",
     ),
+    (ControllerButton::LeftStickUp, "lstick_up", "left stick up"),
+    (
+        ControllerButton::LeftStickDown,
+        "lstick_down",
+        "left stick down",
+    ),
+    (
+        ControllerButton::LeftStickLeft,
+        "lstick_left",
+        "left stick left",
+    ),
+    (
+        ControllerButton::LeftStickRight,
+        "lstick_right",
+        "left stick right",
+    ),
+    (
+        ControllerButton::LeftTrigger,
+        "left_trigger",
+        "the left trigger",
+    ),
+    (
+        ControllerButton::RightTrigger,
+        "right_trigger",
+        "the right trigger",
+    ),
 ];
 
 pub(super) fn pad_button_saved_name(button: ControllerButton) -> &'static str {
@@ -197,4 +223,9 @@ pub fn pad_button_short_name(button: ControllerButton) -> &'static str {
 
 pub(super) fn parse_pad_button_name(id: &str) -> Option<ControllerButton> {
     PAD.iter().find(|(_, i, _)| *i == id).map(|(b, ..)| *b)
+}
+
+/// Every pad button, in the order lists of them go.
+pub(crate) fn pad_buttons() -> impl Iterator<Item = ControllerButton> {
+    PAD.iter().map(|(b, ..)| *b)
 }

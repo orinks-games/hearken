@@ -27,6 +27,19 @@ fn start_speech<G: Game>() -> ThreadedSpeech {
     ThreadedSpeech::spawn(SpeechEnv::with_prefix(G::ENV_PREFIX))
 }
 
+// Give each local playtester a separate profile and a window they can
+// identify in the task switcher. Never use this in a sealed or retail game.
+fn playtest_profile<G: Game>() -> Option<String> {
+    if !cfg!(all(debug_assertions, feature = "live")) || hearken_seal::build_key().is_some() {
+        return None;
+    }
+    std::env::var(format!("{}_TEST_PROFILE", G::ENV_PREFIX))
+        .ok()
+        .filter(|name| {
+            (1..=24).contains(&name.len()) && name.bytes().all(|c| c.is_ascii_alphanumeric())
+        })
+}
+
 /// Say `line` to a player the game is about to leave with nothing else,
 /// then exit with `code`. The line is flushed to the voice, bounded, and
 /// given time to be spoken before speech shuts down, which would otherwise
@@ -78,7 +91,15 @@ fn default_backend(_prefix: &str) -> Result<Box<dyn Backend>, String> {
 }
 
 /// Run `G` until the player quits. Returns the process exit code.
+///
+/// On iPhone and iPad the main thread belongs to UIKit: this hands it over
+/// and runs the game from inside the application, so a game's `main` is
+/// the same on every platform.
 pub fn run<G: Game>(game: G::Data, first: impl FnOnce() -> Box<dyn State<G>>) -> i32 {
+    crate::platform::launch(move || run_game::<G>(game, first))
+}
+
+fn run_game<G: Game>(game: G::Data, first: impl FnOnce() -> Box<dyn State<G>>) -> i32 {
     // An agent session waits for its first tool call before anything opens,
     // saves in a sandbox, and holds a lock of its own (see `agent_server`).
     #[cfg(feature = "agent-server")]
@@ -108,6 +129,17 @@ pub fn run<G: Game>(game: G::Data, first: impl FnOnce() -> Box<dyn State<G>>) ->
         Paths::discover(G::DATA_DIR, G::ENV_PREFIX),
         G::DATA_DIR.to_string(),
     );
+    let profile = playtest_profile::<G>();
+    let (paths, lock, title) = if let Some(name) = &profile {
+        let suffix = format!("playtest-{}", name.to_ascii_lowercase());
+        (
+            paths.nested(&suffix),
+            format!("{lock}-{suffix}"),
+            format!("{} - {name}", G::TITLE),
+        )
+    } else {
+        (paths, lock, G::TITLE.to_string())
+    };
     let mut guard = SingleInstanceGuard::new(&mutex_name(&lock));
     let first_copy = guard.acquire();
     // Only the copy holding the lock may move the last session's log aside.
@@ -121,6 +153,11 @@ pub fn run<G: Game>(game: G::Data, first: impl FnOnce() -> Box<dyn State<G>>) ->
         return say_and_exit::<G>(&line, 0);
     }
 
+    // From here on a run that never gets to a clean exit counts as a crash,
+    // and the next start offers to report it.
+    #[cfg(feature = "report")]
+    let session = hearken_report::Session::begin(&paths.data_dir.join("session.running"));
+
     // An update stopped part-way is undone before anything is read from the
     // game's folder; only the copy holding the lock does it.
     #[cfg(feature = "update")]
@@ -128,7 +165,7 @@ pub fn run<G: Game>(game: G::Data, first: impl FnOnce() -> Box<dyn State<G>>) ->
 
     // The window first, so a failure speaks through one voice started for
     // that line alone.
-    let mut shell = match SdlShell::new(G::TITLE) {
+    let mut shell = match SdlShell::new(&title) {
         Ok(shell) => shell,
         Err(e) => {
             log::error!("could not open a window: {e}");
@@ -141,6 +178,8 @@ pub fn run<G: Game>(game: G::Data, first: impl FnOnce() -> Box<dyn State<G>>) ->
     if fresh {
         settings.language = G::default_language().to_string();
     }
+    #[cfg(feature = "report")]
+    let paths_for_logs = paths.clone();
     let mut ctx = Ctx::new(Box::new(start_speech::<G>()), settings, paths, game);
     let sounds = hearken_audio::discover_clips(G::ENV_PREFIX);
     ctx.install_audio(Audio::deferred(
@@ -151,6 +190,7 @@ pub fn run<G: Game>(game: G::Data, first: impl FnOnce() -> Box<dyn State<G>>) ->
         ctx.settings.controller.enabled,
         Some(shell.controller_factory()),
     );
+    ctx.controller.set_rumble(ctx.settings.controller.rumble);
     ctx.notices.extend(notice);
     ctx.notices.extend(sounds.notice);
     #[cfg(feature = "update")]
@@ -161,11 +201,36 @@ pub fn run<G: Game>(game: G::Data, first: impl FnOnce() -> Box<dyn State<G>>) ->
     // An agent session plays in a sandbox and never shows on the player's
     // Discord.
     #[cfg(feature = "agent-server")]
-    let sandboxed = agent.is_some();
+    let sandboxed = agent.is_some() || profile.is_some();
     #[cfg(not(feature = "agent-server"))]
-    let sandboxed = false;
+    let sandboxed = profile.is_some();
     if let (Some(config), false) = (G::discord(), sandboxed) {
         ctx.discord = crate::discord::Discord::start(&config, ctx.settings.discord.enabled);
+    }
+    if let (Some(config), false) = (G::game_center(), sandboxed) {
+        ctx.game_center = crate::game_center::start(&config);
+    }
+    // Connecting an account opens its page in the browser; an agent session
+    // never opens one on the player's desktop.
+    #[cfg(feature = "online")]
+    if !sandboxed {
+        ctx.online
+            .set_opener(Box::new(|url: &str| sdl2::url::open_url(url).is_ok()));
+    }
+
+    // An agent session plays in a sandbox and never sends a report.
+    #[cfg(feature = "report")]
+    if sandboxed {
+        ctx.reports = crate::reports::Reports::dormant();
+        session.end();
+    } else {
+        let log = crate::logging::log_path(&paths_for_logs, G::ENV_PREFIX);
+        let mut prev = log.clone().into_os_string();
+        prev.push(".prev");
+        ctx.reports.adopt_session(session, vec![log, prev.into()]);
+        // The report's web form opens in the browser.
+        ctx.reports
+            .set_opener(Box::new(|url: &str| sdl2::url::open_url(url).is_ok()));
     }
 
     // Off the game loop; an agent session never updates the real game.

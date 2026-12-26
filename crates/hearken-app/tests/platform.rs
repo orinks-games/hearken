@@ -11,6 +11,65 @@ use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::{Keycode, Mod};
 
 #[test]
+fn ios_touch_area_requires_voiceover_activation() {
+    let bridge = include_str!("../ios/hk_touch.m");
+    assert!(bridge.contains("UIAccessibilityTraitAllowsDirectInteraction"));
+    assert!(bridge.contains("UIAccessibilityDirectTouchOptionRequiresActivation"));
+    assert!(!bridge.contains("UIAccessibilityDirectTouchOptionSilentOnTouch"));
+}
+
+#[test]
+fn ios_touch_area_yields_to_text_entry_and_the_software_keyboard() {
+    let bridge = include_str!("../ios/hk_touch.m");
+    assert!(bridge.contains("!_textEntryActive && !_softwareKeyboardVisible"));
+    assert!(bridge.contains("traits | UIAccessibilityTraitAllowsDirectInteraction"));
+    assert!(bridge.contains("traits & ~UIAccessibilityTraitAllowsDirectInteraction"));
+    for (notification, handler, update) in [
+        (
+            "UIKeyboardWillShowNotification",
+            "keyboardWillShow",
+            "_softwareKeyboardVisible = YES;",
+        ),
+        (
+            "UIKeyboardDidHideNotification",
+            "keyboardDidHide",
+            "_softwareKeyboardVisible = NO;",
+        ),
+    ] {
+        assert!(bridge.contains(notification));
+        let selector = format!("){}:", handler);
+        let body = bridge
+            .split_once(&selector)
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(body.contains(update));
+        assert!(body.contains("[self updateDirectTouch]"));
+    }
+    assert!(bridge
+        .lines()
+        .zip(bridge.lines().skip(1))
+        .any(|(line, next)| {
+            line.trim() == "_textEntryActive = active;"
+                && next.trim() == "[self updateDirectTouch];"
+        }));
+}
+
+#[test]
+fn ios_native_text_field_takes_focus_without_direct_touch() {
+    let bridge = include_str!("../ios/hk_touch.m");
+    assert!(bridge.contains("HKTextField : UITextField"));
+    assert!(bridge.contains("!_textEntryActive && !_softwareKeyboardVisible && !_field"));
+    assert!(bridge.contains("[_field becomeFirstResponder]"));
+    assert!(bridge.contains("self.isAccessibilityElement = NO"));
+    assert!(bridge.contains("UIAccessibilityLayoutChangedNotification, _field"));
+    assert!(bridge.contains("[closed resignFirstResponder]"));
+    assert!(bridge.contains("field.markedTextRange"));
+}
+
+#[test]
 fn a_key_press_carries_the_text_typed_with_it_and_its_repeat_flag() {
     let raw = vec![
         Event::KeyDown {
@@ -162,4 +221,46 @@ fn starting_a_session_keeps_the_last_log_as_prev() {
     assert!(!paths.log_file().exists());
     let prev = std::fs::read_to_string(dir.path().join("session.log.prev")).unwrap();
     assert_eq!(prev, "second", "the one before is replaced");
+}
+
+#[test]
+fn text_after_a_release_still_joins_its_press() {
+    let raw = vec![
+        Event::KeyDown {
+            timestamp: 0,
+            window_id: 0,
+            keycode: Some(Keycode::A),
+            scancode: None,
+            keymod: Mod::NOMOD,
+            repeat: false,
+        },
+        Event::KeyUp {
+            timestamp: 0,
+            window_id: 0,
+            keycode: Some(Keycode::A),
+            scancode: None,
+            keymod: Mod::NOMOD,
+            repeat: false,
+        },
+        Event::TextInput {
+            timestamp: 0,
+            window_id: 0,
+            text: "a".to_string(),
+        },
+    ];
+    assert_eq!(
+        translate_events(raw),
+        [
+            InputEvent::KeyDown {
+                key: Key::A,
+                mods: Mods::NONE,
+                text: Some('a'),
+                repeat: false
+            },
+            InputEvent::KeyUp {
+                key: Key::A,
+                mods: Mods::NONE
+            },
+        ]
+    );
 }

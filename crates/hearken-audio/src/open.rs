@@ -96,6 +96,7 @@ impl Audio {
         // new backend, not the silent one it replaces -- which is dropped
         // right here.
         self.backend = backend;
+        self.acoustic_backend_opened();
         let mut one_shots = Vec::new();
         let mut loops = Vec::new();
         for (i, slot) in self.slots.iter().enumerate() {
@@ -141,7 +142,8 @@ impl Audio {
                 .live
                 .as_mut()
                 .and_then(|live| live.acoustic.take());
-            let played = self.play_with_fallback(&key, source, true, mix, 0.0, bus, voice.as_mut());
+            let played =
+                self.play_with_fallback(&key, source, true, mix, 0.0, bus, voice.as_mut(), None);
             if let Some(live) = self.slots[index as usize].live.as_mut() {
                 live.acoustic = voice;
                 // Rendered again on the next update, for the new backend.

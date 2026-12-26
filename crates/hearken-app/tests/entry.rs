@@ -6,7 +6,8 @@ use std::rc::Rc;
 use common::{Probe, TestData, TestGame};
 use hearken_app::screens::text_entry::INSTRUCTIONS;
 use hearken_app::screens::{TextEntryScreen, TimedMessage};
-use hearken_app::{ControllerButton, Ctx, Headless, InputEvent, Key};
+use hearken_app::shell::NativeTextField;
+use hearken_app::{ControllerButton, Ctx, Headless, InputEvent, Key, Shell, State};
 use hearken_speech::SpeechChannel;
 
 /// A name field over a root screen. What Enter hands back lands in the
@@ -28,6 +29,93 @@ fn type_text(h: &mut Headless<TestGame>, text: &str) {
     for ch in text.chars() {
         h.send(InputEvent::typed(ch));
     }
+}
+
+#[test]
+fn native_edits_preserve_the_caret_and_normalize_pasted_text() {
+    let (mut h, _) = field();
+    let mut entry = TextEntryScreen::unlabelled("Name", |_: &mut Ctx<TestGame>, _| {}).max_len(4);
+    entry.apply_native_text_edit(&mut h.app.ctx, "A😀\nBCExtra", 4);
+    let native = entry.native_text_field().unwrap();
+    assert_eq!(native.label, "Name");
+    assert_eq!(native.text, "A😀BC");
+    assert_eq!(native.cursor, 3);
+    assert_eq!(entry.cursor(), 2);
+
+    entry.apply_native_text_edit(&mut h.app.ctx, "A😀BC", 1);
+    assert_eq!(entry.cursor(), 1);
+    assert_eq!(entry.native_text_field().unwrap().cursor, 1);
+    h.clear();
+    entry.apply_native_text_edit(&mut h.app.ctx, "Ax😀BC", 2);
+    assert_eq!(entry.text(), "A😀BC");
+    assert_eq!(entry.cursor(), 1);
+    assert_eq!(h.spoken(), ["The field is full."]);
+    entry.apply_native_text_edit(&mut h.app.ctx, "", 0);
+    assert!(entry.text().is_empty());
+    assert_eq!(entry.cursor(), 0);
+}
+
+#[test]
+fn native_fields_require_editable_text() {
+    let (mut h, _) = field();
+    let mut entry = TextEntryScreen::unlabelled("Chat", |_: &mut Ctx<TestGame>, _| {}).ready_lines(
+        vec!["Hello".into()],
+        Some("Sign in first.".into()),
+        |_, _| {},
+    );
+    assert!(entry.native_text_field().is_none());
+    entry.apply_native_text_edit(&mut h.app.ctx, "Hello", 5);
+    assert!(entry.text().is_empty());
+    assert!(Probe::new("capture").native_text_field().is_none());
+}
+
+#[test]
+fn the_native_edit_arrives_before_return_and_the_field_closes_on_exit() {
+    #[derive(Default)]
+    struct NativeShell {
+        fields: Vec<Option<NativeTextField>>,
+        typing: Vec<bool>,
+    }
+
+    impl Shell for NativeShell {
+        fn poll(&mut self) -> Vec<InputEvent> {
+            vec![InputEvent::key(Key::Return)]
+        }
+
+        fn render(&mut self, _: &[String]) {}
+
+        fn frame(&mut self) -> f64 {
+            0.0
+        }
+
+        fn wants_native_text_field(&self) -> bool {
+            true
+        }
+
+        fn set_native_text_field(&mut self, field: Option<NativeTextField>) -> bool {
+            let open = field.is_some();
+            self.fields.push(field);
+            open
+        }
+
+        fn take_native_text_edit(&mut self) -> Option<(String, usize)> {
+            Some(("A😀b".into(), 3))
+        }
+
+        fn set_text_input(&mut self, on: bool) {
+            self.typing.push(on);
+        }
+    }
+
+    let (mut h, confirmed) = field();
+    let mut shell = NativeShell::default();
+    h.app
+        .run_with(&mut shell, |app, _, _| app.ctx.running = false);
+    assert_eq!(*confirmed.borrow(), ["A😀b"]);
+    assert_eq!(shell.fields[0].as_ref().unwrap().label, "Name");
+    assert_eq!(shell.fields[1].as_ref().unwrap().cursor, 3);
+    assert!(shell.fields.last().unwrap().is_none());
+    assert!(shell.typing.iter().all(|on| !on));
 }
 
 #[test]
@@ -225,4 +313,22 @@ fn empty_instructions_are_left_out_on_arrival_but_f1_still_explains() {
     h.clear();
     h.press(Key::F1);
     assert_eq!(h.spoken(), [INSTRUCTIONS]);
+}
+
+#[test]
+fn a_text_field_names_gestures_on_a_touch_screen() {
+    let mut h = Headless::new(TestData::default(), Probe::new("root"));
+    h.app.ctx.set_uses_touch(true);
+    h.clear();
+    h.app.ctx.push(TextEntryScreen::<TestGame>::new(
+        "New player",
+        "Name",
+        |_ctx: &mut Ctx<TestGame>, _text: &str| {},
+    ));
+    h.frame(0.0);
+    let spoken = h.spoken().join(" ");
+    assert!(spoken.contains("Type, then double tap."), "{spoken}");
+    for key in ["Enter", "Escape", "Home", "Left"] {
+        assert!(!spoken.contains(key), "{key} in {spoken}");
+    }
 }

@@ -12,7 +12,7 @@ build = "build.rs"
 [features]
 default = ["kira", "testing", "visuals", "hrtf"]
 visuals = ["dep:ab_glyph", "dep:memmap2"]
-kira = ["hearken-audio/kira", "hearken-speech/genny-voice"]
+kira = ["hearken-audio/kira", "hearken-speech/genny-voice", "dep:vorbis_rs"]
 # Headphone rendering of acoustic sounds through an HRTF, with the MIT KEMAR
 # set bundled (about 1.2 MB). A game that never turns acoustics on can drop it.
 hrtf = ["kira", "hearken-audio/hrtf"]
@@ -23,17 +23,27 @@ testing = ["dep:tempfile"]
 # by ear (see `agent_server`). For developer builds; `hearken release`
 # leaves a game's `agent-server` feature out.
 agent-server = []
-# `ctx.online`: verified runs sent to the game's server (see `online`), and
-# connecting an account from Settings. HTTPS through ureq.
-online = ["dep:ureq", "dep:hearken-replay"]
+# `ctx.online`: verified runs sent to the game's server (see `online`),
+# connecting an account from Settings, and `ctx.rooms`: online play between
+# players (see `hearken-rooms` and `screens::rooms`). HTTPS through ureq.
+online = ["dep:ureq", "dep:hearken-replay", "dep:hearken-rooms", "dep:sha2"]
+# Live shared worlds and opt-in desktop microphone support.
+live = ["online", "hearken-rooms/live", "dep:hearken-comms", "hearken-comms/live"]
 # Discord Rich Presence for a game that gives `Game::discord` an application
 # ID: the real client over Discord's local pipe. Without it the hooks still
 # compile and nothing reaches Discord.
 discord = ["hearken-discord/ipc"]
+# Apple Game Center on iPhone and iPad (`ctx.game_center`, `Game::game_center`).
+# Without it (or off iOS) the hooks still compile and stay dormant.
+game-center = ["hearken-game-center/ios"]
 # A released game updating itself, for a game that names where its updates
 # are published in `Game::updates`: the check, the spoken screens and the
 # swap. HTTPS through ureq.
 update = ["dep:hearken-update", "hearken-update/http"]
+# Problem reports emailed to the developer through a relay the game names
+# in `Game::reports`: the Report a problem screen, the log attached, and the
+# offer to report a crash at the next start. HTTPS through ureq.
+report = ["dep:hearken-report", "hearken-report/http"]
 
 [dependencies]
 ab_glyph = { version = "0.2", optional = true }
@@ -46,6 +56,8 @@ hearken-synth.workspace = true
 hearken-seal.workspace = true
 # Discord Rich Presence (`ctx.discord`); the pipe itself needs `discord`.
 hearken-discord.workspace = true
+# Apple Game Center (`ctx.game_center`); the iOS GameKit shim needs `game-center`.
+hearken-game-center.workspace = true
 log.workspace = true
 env_logger.workspace = true
 serde.workspace = true
@@ -54,7 +66,14 @@ dirs.workspace = true
 tempfile = { workspace = true, optional = true }
 ureq = { workspace = true, optional = true }
 hearken-replay = { workspace = true, optional = true }
+hearken-rooms = { workspace = true, optional = true }
+hearken-comms = { path = "../hearken-comms", optional = true }
+# Synced files' checksums (`sync`).
+sha2 = { version = "0.11", default-features = false, optional = true }
 hearken-update = { workspace = true, optional = true }
+hearken-report = { workspace = true, optional = true }
+# Soundtrack exports as Ogg Vorbis (libvorbis, built from source; BSD).
+vorbis_rs = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -72,8 +91,19 @@ sdl2 = { workspace = true, features = ["bundled", "static-link"] }
 [target.'cfg(target_os = "ios")'.dependencies]
 sdl2 = { workspace = true, features = ["bundled", "static-link"] }
 
+# Android compiles SDL2 from source as its own libSDL2.so rather than static:
+# SDL's Java activity reaches SDL through JNI symbols, and sdl2-sys's static
+# Android branch emits -lhidapi which does not exist as a linkable library.
+[target.'cfg(target_os = "android")'.dependencies]
+sdl2 = { workspace = true, features = ["bundled"] }
+
+[build-dependencies]
+cc = "1"
+
 [dev-dependencies]
 tempfile.workspace = true
 # Release archives for the update tests.
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
+# Reads exported Oggs back in the soundtrack tests.
+vorbis_rs.workspace = true

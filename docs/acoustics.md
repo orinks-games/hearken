@@ -230,6 +230,12 @@ than turning sounds up one by one.
 
 ## Headphones (HRTF)
 
+Games depending on `hearken` can enable its `hrtf` Cargo feature and use
+`hearken::audio::AcousticSettings`. The feature is optional on `hearken`
+so existing games can keep their current binary size. Enable the setting
+only when the player chooses headphones. A bus using the acoustic HRTF
+should not also have a headphone insert, which would filter the sound twice.
+
 With the `hrtf` feature (on by default in `hearken-app`) and
 `AcousticSettings::hrtf` set, each sound's main arrival is convolved with a
 head-related transfer function, through the `sofar` crate. This gives

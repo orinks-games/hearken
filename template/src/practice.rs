@@ -1,11 +1,10 @@
 use std::f32::consts::TAU;
 
 use hearken::screens::PauseScreen;
-use hearken::text::sentence_start;
-use hearken::{Bus, Ctx, InputEvent, Key, Sound, State, Vec3};
+use hearken::{Bus, Ctx, InputEvent, Key, Sound, State, TouchMode, Vec3};
 
 use crate::sound::engine;
-use crate::{HelloAction, HelloGame, Title, HELP};
+use crate::{HelloAction, HelloGame, Title, HELP, HELP_TOUCH};
 
 /// How often the beacon pings. A game would reasonably tune this.
 const PING_SECONDS: f64 = 0.8;
@@ -42,9 +41,22 @@ fn to_title(ctx: &mut Ctx<HelloGame>) {
     ctx.reset_to(Title::new());
 }
 
-/// "Space", or "The A button" on a controller, to open a sentence.
-fn count_control(ctx: &Ctx<HelloGame>) -> String {
-    sentence_start(&ctx.control_name(HelloAction::Count))
+/// How to pause: a key, or on the touch screen the gesture every play
+/// screen gets for Escape.
+fn pause_control(ctx: &Ctx<HelloGame>) -> &'static str {
+    ctx.keys_or_touch("Escape pauses.", "Flick down with two fingers to pause.")
+}
+
+/// "Press Space to count, hold Up to rev the engine", in the words of the
+/// keyboard, the controller or the touch screen.
+fn controls(ctx: &Ctx<HelloGame>) -> String {
+    let count = ctx.control_prompt(HelloAction::Count);
+    let rev = if ctx.uses_touch() {
+        ctx.control_name(HelloAction::Throttle)
+    } else {
+        format!("hold {}", ctx.control_name(HelloAction::Throttle))
+    };
+    format!("{count} to count, {rev} to rev the engine.")
 }
 
 impl State<HelloGame> for Practice {
@@ -57,10 +69,10 @@ impl State<HelloGame> for Practice {
             .audio
             .start_voice(engine, &[("throttle", 0.0)], None, Bus::EFFECTS);
         self.ping_in = PING_SECONDS;
-        let count = count_control(ctx);
-        let throttle = ctx.control_name(HelloAction::Throttle);
         ctx.say(format!(
-            "The practice room. A beacon circles you. {count} counts, hold {throttle} to rev the engine, Escape pauses."
+            "The practice room. A beacon circles you. {} {}",
+            controls(ctx),
+            pause_control(ctx)
         ));
     }
 
@@ -74,6 +86,12 @@ impl State<HelloGame> for Practice {
         ctx.say(format!("The practice room. The count is {}.", self.count));
     }
 
+    /// Gestures here are the game's own: a double tap counts rather than
+    /// choosing a menu row.
+    fn touch_mode(&self) -> TouchMode {
+        TouchMode::Play
+    }
+
     fn handle_input(&mut self, ctx: &mut Ctx<HelloGame>, event: &InputEvent) {
         // A held key repeats; one press is one count, one pause.
         if event.is_repeat() {
@@ -83,7 +101,7 @@ impl State<HelloGame> for Practice {
             self.count += 1;
             ctx.say(self.count.to_string());
         } else if event.pressed() == Some(Key::Escape) {
-            ctx.push(PauseScreen::<HelloGame>::new(HELP, to_title));
+            ctx.push(PauseScreen::<HelloGame>::new(HELP, to_title).with_touch_help(HELP_TOUCH));
         }
     }
 
@@ -116,10 +134,6 @@ impl State<HelloGame> for Practice {
     }
 
     fn help(&self, ctx: &Ctx<HelloGame>) -> String {
-        format!(
-            "{} counts out loud. Hold {} to rev the engine. Escape opens the pause menu.",
-            count_control(ctx),
-            ctx.control_name(HelloAction::Throttle)
-        )
+        format!("{} {}", controls(ctx), pause_control(ctx))
     }
 }

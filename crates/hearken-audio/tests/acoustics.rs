@@ -124,6 +124,60 @@ fn open_air() -> Arc<Scene> {
 }
 
 #[test]
+fn a_scheduled_positioned_clip_waits_for_the_clock_and_the_trip_through_air() {
+    use hearken_audio::{MemoryClips, Start};
+
+    let mut click = vec![0.0; RATE as usize / 4];
+    click[0] = 1.0;
+    let clips = MemoryClips::default().with("click", hearken_synth::wav_bytes(&click, RATE));
+    let mut audio = Audio::new(
+        Box::new(KiraBackend::offline(RATE).unwrap()),
+        Box::new(clips),
+    );
+    audio.set_acoustics(Some(bare()));
+    let scene = open_air();
+    audio.set_listener(Vec3::new(0.0, 0.0, 1.5), 0.0);
+    audio.update_acoustic(&scene);
+    audio.start_at_with(
+        "click",
+        Some(Vec3::new(0.0, 17.0, 1.5)),
+        Bus::EFFECTS,
+        Start {
+            at_s: Some(0.1),
+            ..Start::default()
+        },
+    );
+    let out = run(&mut audio, &scene, 0.3, |_, _| {});
+    let at = onset(&out, 0.005).expect("the scheduled click is heard");
+    let expected = (0.1 + 17.0 / scene.speed_of_sound()) * f64::from(RATE);
+    assert!(
+        (at as f64 - expected).abs() < 512.0,
+        "onset {at}, expected {expected}"
+    );
+}
+
+#[test]
+fn leaving_an_acoustic_scene_stops_obstacle_sense_and_allows_reentry() {
+    let mut audio = offline();
+    let room = closed_room();
+    audio.set_acoustics(Some(AcousticSettings {
+        obstacle_sense: 1.0,
+        ..AcousticSettings::default()
+    }));
+    audio.set_listener(Vec3::new(0.0, 0.0, 1.5), 0.0);
+    let before = run(&mut audio, &room, 0.5, |_, _| {});
+    assert!(energy(&before, 0) > 0.0);
+    audio.update(&|_| false);
+    let away = audio.render(ms(600.0)).unwrap();
+    assert!(
+        energy(&away[ms(400.0)..], 0) < 1e-10,
+        "sense continued after the scene closed"
+    );
+    let after = run(&mut audio, &room, 0.5, |_, _| {});
+    assert!(energy(&after, 0) > 0.0);
+}
+
+#[test]
 fn sound_arrives_after_its_travel_time() {
     let mut audio = offline();
     audio.set_acoustics(Some(bare()));
@@ -274,6 +328,38 @@ fn tail_energy(room: bool) -> f64 {
     );
     let out = run(&mut audio, &scene, 0.6, |_, _| {});
     energy(&out[ms(120.0)..], 0) + energy(&out[ms(120.0)..], 1)
+}
+
+#[test]
+fn a_room_computed_while_opening_reaches_the_new_device() {
+    use std::time::{Duration, Instant};
+
+    let (go, wait) = std::sync::mpsc::channel();
+    let mut audio = Audio::deferred(
+        move || {
+            wait.recv().unwrap();
+            Ok(Box::new(KiraBackend::offline(RATE).unwrap()) as Box<dyn Backend>)
+        },
+        Box::new(LooseClips::none()),
+    );
+    let scene = closed_room();
+    audio.set_listener(Vec3::new(3.0, 2.0, 1.5), 0.0);
+    audio.update_acoustic(&scene);
+    go.send(()).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while audio.opening() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+        audio.update_acoustic(&scene);
+    }
+    assert!(!audio.opening());
+    audio.start_feed(
+        Signal::click(),
+        Some(Vec3::new(5.0, 4.0, 1.5)),
+        Bus::EFFECTS,
+    );
+    let out = run(&mut audio, &scene, 0.6, |_, _| {});
+    let tail = energy(&out[ms(120.0)..], 0) + energy(&out[ms(120.0)..], 1);
+    assert!(tail > 0.5 * tail_energy(true), "missing room tail: {tail}");
 }
 
 #[test]

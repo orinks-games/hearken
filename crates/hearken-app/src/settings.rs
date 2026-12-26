@@ -53,6 +53,11 @@ pub struct Settings<GS> {
     /// Updates, for a game that offers them.
     #[serde(default, skip_serializing_if = "UpdateSettings::is_default")]
     pub updates: UpdateSettings,
+    #[serde(default, skip_serializing_if = "ReportSettings::is_default")]
+    pub reports: ReportSettings,
+    /// The touch screen, on a phone or tablet.
+    #[serde(default, skip_serializing_if = "TouchSettings::is_default")]
+    pub touch: TouchSettings,
     #[serde(default)]
     pub game: GS,
 }
@@ -70,8 +75,30 @@ impl<GS: Default> Default for Settings<GS> {
             online: OnlineSettings::default(),
             discord: DiscordSettings::default(),
             updates: UpdateSettings::default(),
+            reports: ReportSettings::default(),
+            touch: TouchSettings::default(),
             game: GS::default(),
         }
+    }
+}
+
+/// The touch screen, on a phone or tablet.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct TouchSettings {
+    /// Whether gestures are answered with a haptic. On by default.
+    pub haptics: bool,
+}
+
+impl Default for TouchSettings {
+    fn default() -> Self {
+        TouchSettings { haptics: true }
+    }
+}
+
+impl TouchSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
     }
 }
 
@@ -90,6 +117,29 @@ impl Default for DiscordSettings {
 }
 
 impl DiscordSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Problem reports, for a game that takes them (`Game::reports`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct ReportSettings {
+    /// Whether a start after a crash offers to report it. Off once the
+    /// player chooses Don't ask again.
+    pub ask_after_crash: bool,
+}
+
+impl Default for ReportSettings {
+    fn default() -> Self {
+        ReportSettings {
+            ask_after_crash: true,
+        }
+    }
+}
+
+impl ReportSettings {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -147,10 +197,55 @@ pub struct OnlineSettings {
     /// The name the server knows the player by.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// A guest: a player with no account, named by the server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guest: bool,
+    /// How other players' chat lines are heard.
+    #[cfg(feature = "online")]
+    #[serde(default, skip_serializing_if = "crate::chat::ChatLevel::is_default")]
+    pub chat: crate::chat::ChatLevel,
+    /// Receive level only. Never persist permission to use a microphone.
+    #[cfg(feature = "live")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_volume: Option<u8>,
+    /// Which lobby notices reach the player in a game.
+    #[cfg(feature = "online")]
+    #[serde(default, skip_serializing_if = "crate::lobby::NoticeLevel::is_default")]
+    pub notices: crate::lobby::NoticeLevel,
+    /// Who may see the player as here.
+    #[cfg(feature = "online")]
+    #[serde(default, skip_serializing_if = "hearken_rooms::Visibility::is_default")]
+    pub show: hearken_rooms::Visibility,
+    /// Whether the player has been told, once, that others see them here.
+    #[cfg(feature = "online")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shown_told: bool,
+    /// The account name that agreed to the game's chat rules, if any.
+    #[cfg(feature = "online")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_rules: Option<String>,
 }
 
 impl OnlineSettings {
+    #[cfg(feature = "live")]
+    pub fn voice_volume(&self) -> u8 {
+        self.live_volume.unwrap_or(80).min(100)
+    }
+
     pub fn is_empty(&self) -> bool {
+        #[cfg(feature = "live")]
+        if self.live_volume.is_some() {
+            return false;
+        }
+        #[cfg(feature = "online")]
+        if !self.chat.is_default()
+            || !self.notices.is_default()
+            || !self.show.is_default()
+            || self.shown_told
+            || self.chat_rules.is_some()
+        {
+            return false;
+        }
         self.token.is_none() && self.name.is_none()
     }
 }
@@ -171,16 +266,26 @@ impl Default for MenuSettings {
     }
 }
 
-/// Whether the game listens to a game controller.
+/// Whether the game listens to a game controller, and whether the
+/// controller rumbles.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct ControllerSettings {
     pub enabled: bool,
+    pub rumble: bool,
+    /// The player's controller keys: pad input (`"right_trigger"`,
+    /// `"mod+x"`) to the key it presses (`"r"`), an empty key for
+    /// nothing. Only changes are kept; see [`crate::pad_keys`].
+    pub keys: BTreeMap<String, String>,
 }
 
 impl Default for ControllerSettings {
     fn default() -> Self {
-        ControllerSettings { enabled: true }
+        ControllerSettings {
+            enabled: true,
+            rumble: true,
+            keys: BTreeMap::new(),
+        }
     }
 }
 

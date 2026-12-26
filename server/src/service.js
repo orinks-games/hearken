@@ -9,24 +9,24 @@
 //   POST activate/start       begins connecting an account
 //   POST activate/poll        { device_code }: whether the player approved it
 //   GET  <kind>/<path...>     a handler's own read route, when it has one
+//   rooms, rooms/...          matches and chat between players (see rooms.js),
+//                             when the service is given a `rooms` store
+//   saves/<name>[/head]       a copy of the player's save kept with their
+//                             account (see saves.js), when given `saves`
 //
 // docs/online.md in the Hearken repository is the protocol in full.
 
 import { BUILD_OFFSET, buildOf, MAX_RUN_BYTES, RulesError, sha256Hex } from "./rules.js";
+import { Refusal, refuse } from "./refusal.js";
+import { roomRoutes } from "./rooms.js";
+import { zoneRoutes } from "./zones.js";
+import { memoryPresence } from "./lobby.js";
+import { saveRoutes } from "./saves.js";
 
 export const KIND_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
-/** Thrown by a handler to refuse a run: becomes 422 { error: code, message }. */
-export class Refusal extends Error {
-  constructor(code, message) {
-    super(message ?? code);
-    this.code = code;
-  }
-}
-
-export function refuse(code, message) {
-  return new Refusal(code, message);
-}
+// Thrown by a handler to refuse a run: becomes 422 { error: code, message }.
+export { Refusal, refuse };
 
 function json(body, status = 200, headers = {}) {
   return new Response(JSON.stringify(body), {
@@ -110,6 +110,35 @@ function isSeed(seed) {
  *   X-Forwarded-For address (the one the nearest proxy saw) by default.
  * @param {(event: object) => void} [options.log]
  *   Where unexpected errors go; `console.warn` by default.
+ * @param {({ guest, player }) => Promise<void>} [options.onLink]
+ *   Called once when a guest connects an account: `guest` is the guest's
+ *   id, `player` the account. Move the guest's scores here.
+ * @param {object} [options.rooms]  Where rooms and their events live (see
+ *   `memoryRooms`). Without it the rooms routes answer 404.
+ * @param {object} [options.world] A shared map built with `createWorld`.
+ *   Leave it out to keep the existing routes and storage unchanged.
+ * @param {object} [options.saves]  Synced files: `{ store, files, guests?,
+ *   onSave? }` (see `saveRoutes` in saves.js). Without it the saves routes
+ *   answer 404.
+ * @param {({ text, tag, quick, player, room }) => Promise<boolean | string | { code, message } | undefined>} [options.screen]
+ *   Looks at each chat line before it is stored: `false` or a string (a
+ *   line for the player) refuses it as `screened`; `{ code, message }`
+ *   refuses it with the game's own code (`muted`, say). A ready line comes
+ *   with `quick` set to its id, so a word list can pass it while a chat
+ *   ban still holds.
+ * @param {({ reporter, about, room, lines, context, marked, note }) => Promise<void>} [options.report]
+ *   Takes a player's report of another: who, where (null for a name met
+ *   outside a room), the reported player's last lines there, the lines
+ *   from anyone around the marked one, and that line. Without it reports
+ *   are only logged.
+ * @param {(player) => Promise<{ chat?: string, until?: number, message?: string } | null>} [options.standing]
+ *   The player's chat standing, carried on each pulse as `standing`: for
+ *   a host that keeps warnings and chat bans. A `message` is for the
+ *   player to hear once; the host clears it when it has been carried.
+ * @param {string} [options.handleKey]  A secret mixed into every player's
+ *   handle, so a handle cannot be worked out from an account id seen
+ *   elsewhere. Set it once and keep it: changing it changes every handle,
+ *   and mutes and blocks are kept by handle.
  * @param {object} [options.limits]
  */
 export function createService(options) {
@@ -127,6 +156,15 @@ export function createService(options) {
     clientKey = (request) =>
       (request.headers.get("x-forwarded-for") ?? "").split(",").pop().trim() || "unknown",
     log = (event) => console.warn("hearken-online", event),
+    // Called once when a guest connects an account: move the guest's scores.
+    onLink = async () => {},
+    rooms: roomStore = null,
+    saves = null,
+    screen,
+    report,
+    standing,
+    handleKey = "",
+    now = () => Date.now(),
   } = options;
   const limits = {
     runsPerMinute: 20,
@@ -134,15 +172,42 @@ export function createService(options) {
     // A game polls every 5 seconds; this leaves room for several players
     // connecting behind one address.
     pollsPerMinute: 120,
+    // New guests from one address in a day, and new names one guest can ask for.
+    guestsPerDay: 5,
+    renamesPerHour: 20,
     ...options.limits,
   };
   for (const kind of Object.keys(handlers)) {
+    if (options.world && kind === "zones") throw new Error('The world uses the "zones" route');
     if (!KIND_PATTERN.test(kind)) throw new Error(`"${kind}" cannot name a kind of run`);
-    if (typeof handlers[kind].expect !== "function" || typeof handlers[kind].accept !== "function") {
+    const handler = handlers[kind];
+    if (handler.seats) {
+      if (kind === "rooms") throw new Error(`"rooms" cannot name a kind: it is the rooms route`);
+      // A channel: seats and chat, nothing to play.
+      if (handler.rules === undefined) continue;
+      // A kind played in rooms: the server starts it and takes the outcome.
+      if (typeof handler.rules !== "string" || typeof handler.start !== "function" || typeof handler.accept !== "function") {
+        throw new Error(`the room handler for "${kind}" needs rules, start() and accept()`);
+      }
+      continue;
+    }
+    if (kind === "saves") throw new Error(`"saves" cannot name a kind: it is the saves route`);
+    if (typeof handler.expect !== "function" || typeof handler.accept !== "function") {
       throw new Error(`the handler for "${kind}" needs expect() and accept()`);
     }
   }
   const base = basePath.replace(/\/+$/, "");
+  const presence = options.presence ?? (roomStore ? memoryPresence() : null);
+  const zones = options.world
+    ? zoneRoutes({ world: options.world, rooms: roomStore, accounts, limiter,
+        presence, handleKey, bearer, readJson, now, json, error, limits: options.limits })
+    : null;
+  const rooms = roomStore
+    ? roomRoutes({ rooms: roomStore, accounts, limiter, rules, handlers, log, bearer, readJson, now, screen, report, standing, handleKey, limits: options.limits, presence, lobbyLimits: options.lobbyLimits })
+    : null;
+  const savesRoute = saves
+    ? saveRoutes({ saves, accounts, limiter, bearer, readBody, json, error, log, now, limits: options.limits })
+    : null;
 
   async function submit(request, url) {
     const kind = url.searchParams.get("kind") ?? "";
@@ -244,11 +309,41 @@ export function createService(options) {
       return error(429, "rate-limited", undefined, { "retry-after": "60" });
     }
     const body = await readJson(request);
+    // A guest connecting an account says so with its own token, so its
+    // scores can follow it.
+    const token = bearer(request);
+    const guest = token ? await accounts.player(token) : null;
     const started = await accounts.startActivation({
       clientKey: clientKey(request),
       machine: typeof body?.machine === "string" ? body.machine.slice(0, 64) : undefined,
+      guest: guest?.guest ? guest : undefined,
     });
     return json(started);
+  }
+
+  // A player with no account: the server names it, from word lists, so no
+  // name a player typed ever reaches a board.
+  async function guest(request) {
+    if (typeof accounts.createGuest !== "function") return error(404, "not-found");
+    if (!(await limiter.allow(`guest:${clientKey(request)}`, limits.guestsPerDay, 86_400_000))) {
+      return error(429, "rate-limited", undefined, { "retry-after": "3600" });
+    }
+    const made = await accounts.createGuest({ clientKey: clientKey(request) });
+    return json({ status: "ready", token: made.token, name: made.name, guest: true });
+  }
+
+  async function rename(request) {
+    if (typeof accounts.renameGuest !== "function") return error(404, "not-found");
+    const token = bearer(request);
+    const player = token ? await accounts.player(token) : null;
+    if (!player) return error(401, "signed-out");
+    if (!player.guest) return error(422, "not-a-guest");
+    if (!(await limiter.allow(`rename:${player.id}`, limits.renamesPerHour, 3_600_000))) {
+      return error(429, "rate-limited", undefined, { "retry-after": "600" });
+    }
+    const name = await accounts.renameGuest(player);
+    if (!name) return error(422, "not-a-guest");
+    return json({ ok: true, name });
   }
 
   async function poll(request) {
@@ -265,6 +360,13 @@ export function createService(options) {
     const result = await accounts.pollActivation(code);
     if (result.status === "expired") return json({ status: "expired" }, 410);
     if (result.status === "ready") {
+      if (result.linked) {
+        try {
+          await onLink({ guest: result.linked, player: await accounts.player(result.token) });
+        } catch (e) {
+          log({ error: String(e?.stack ?? e), note: "a guest's scores were not moved to its account" });
+        }
+      }
       return json({ status: "ready", token: result.token, name: result.name ?? null });
     }
     return json({ status: "pending" });
@@ -290,11 +392,16 @@ export function createService(options) {
     }
     const parts = path.split("/").filter(Boolean);
     const method = request.method.toUpperCase();
+    if (rooms && parts[0] === "rooms") return rooms(request, method, parts, url);
+    if (zones && parts[0] === "zones") return zones(request, method, parts);
+    if (parts[0] === "saves") return savesRoute ? savesRoute(request, method, parts) : error(404, "not-found");
     if (method === "POST" && parts.length === 1 && parts[0] === "runs") return submit(request, url);
     if (method === "POST" && parts.length === 1 && parts[0] === "start") return begin(request, url);
     if (method === "POST" && parts.length === 2 && parts[0] === "activate") {
       if (parts[1] === "start") return start(request);
       if (parts[1] === "poll") return poll(request);
+      if (parts[1] === "guest") return guest(request);
+      if (parts[1] === "rename") return rename(request);
     }
     if (method === "GET" && parts.length >= 1 && KIND_PATTERN.test(parts[0])) {
       return read(request, parts[0], parts.slice(1));

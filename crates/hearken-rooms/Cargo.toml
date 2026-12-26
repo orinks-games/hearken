@@ -1,0 +1,32 @@
+[package]
+name = "hearken-rooms"
+description = "Online play between players: rooms, seats, server-ordered turns, chat and presence, as a client any game loop can poll"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = ["http"]
+# The real HTTPS client. Tests swap in a scripted transport and leave it off.
+http = ["dep:ureq"]
+# A live session runs on its own thread, independently of the HTTP client.
+live = ["dep:base64", "dep:futures-util", "dep:rustls", "dep:tokio", "dep:tokio-websockets", "dep:http"]
+
+# No audio, speech or window code: a game with its own screens (Freight
+# Fate) embeds this as it embeds hearken-update, and hearken-app wraps it
+# as `ctx.rooms`.
+[dependencies]
+hearken-replay.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+ureq = { workspace = true, optional = true }
+base64 = { version = "0.22", optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["sink"], optional = true }
+rustls = { workspace = true, optional = true }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"], optional = true }
+tokio-websockets = { version = "0.13.4", features = ["client", "server", "ring", "getrandom", "rustls-webpki-roots", "rustls-tls12"], optional = true }
+http = { version = "1", optional = true }

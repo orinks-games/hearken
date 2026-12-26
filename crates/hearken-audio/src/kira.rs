@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hearken_synth::Voice;
+use kira::clock::{ClockHandle, ClockSpeed, ClockTime};
 use kira::effect::filter::{FilterBuilder, FilterHandle};
 use kira::effect::panning_control::{PanningControlBuilder, PanningControlHandle};
 use kira::effect::Effect;
@@ -44,7 +45,7 @@ use crate::voicing::{CabSpeakersDsp, Insert};
 mod capture;
 mod device;
 
-pub use device::{DeviceBackend, DeviceError};
+pub use device::{output_wakes, set_output_suspended, wake_output, DeviceBackend, DeviceError};
 
 /// How many sounds can play at once: one Kira sub-track each.
 const CHANNELS: usize = 512;
@@ -195,6 +196,10 @@ pub struct KiraBackend<B: kira::backend::Backend = DeviceBackend> {
     reverb: Option<(ReverbSend, SendTrackHandle)>,
     /// The mixer's sample rate, once the audio thread has said; 0 before.
     rate: Arc<AtomicU32>,
+    /// Ticks once a second of mixed sound from the moment Kira starts:
+    /// the clock scheduled starts wait on. `None` if Kira had no room for
+    /// it, and every start is then at once.
+    clock: Option<ClockHandle>,
 }
 
 impl KiraBackend {
@@ -235,8 +240,19 @@ impl<B: kira::backend::Backend> KiraBackend<B> {
                 None
             }
         };
+        let clock = match manager.add_clock(ClockSpeed::SecondsPerTick(1.0)) {
+            Ok(mut clock) => {
+                clock.start();
+                Some(clock)
+            }
+            Err(e) => {
+                log::warn!("kira: no clock for scheduled starts ({e}); they start at once");
+                None
+            }
+        };
         Ok(KiraBackend {
             manager: Some(manager),
+            clock,
             capture,
             channels: HashMap::new(),
             fading: Vec::new(),
@@ -401,6 +417,7 @@ fn play_clip(
     pitch: f32,
     from_s: f64,
     whole: bool,
+    at: Option<ClockTime>,
 ) -> Result<(Playing, f64), BackendError> {
     let stream_over = if whole {
         usize::MAX
@@ -416,6 +433,9 @@ fn play_clip(
         if looping {
             data = data.loop_region(file_region(points));
         }
+        if let Some(at) = at {
+            data = data.start_time(at);
+        }
         let length = data.duration().as_secs_f64();
         track
             .play(data)
@@ -426,6 +446,9 @@ fn play_clip(
         let mut data = data.playback_rate(rate(pitch)).start_position(from);
         if looping {
             data = data.loop_region(file_region(points));
+        }
+        if let Some(at) = at {
+            data = data.start_time(at);
         }
         let length = data.duration().as_secs_f64();
         track
@@ -536,9 +559,20 @@ impl Effect for Amp {
 }
 
 impl<B: kira::backend::Backend> KiraBackend<B> {
-    #[allow(clippy::too_many_arguments)]
+    /// `at_s` seconds on the clock as Kira's time, or `None` with no clock.
+    fn clock_time(&self, at_s: f64) -> Option<ClockTime> {
+        let clock = self.clock.as_ref()?;
+        let at_s = at_s.max(0.0);
+        Some(ClockTime {
+            clock: clock.id(),
+            ticks: at_s.floor() as u64,
+            fraction: at_s.fract(),
+        })
+    }
+
     /// A channel of its own for `source`: a sub-track carrying `insert`
     /// first, if there is one, then the low-pass, the panner and the gain.
+    #[allow(clippy::too_many_arguments)]
     fn start_channel(
         &mut self,
         _key: &str,
@@ -548,7 +582,9 @@ impl<B: kira::backend::Backend> KiraBackend<B> {
         from_s: f64,
         insert: Option<&Insert>,
         acoustic: Option<AcousticDsp>,
+        at_s: Option<f64>,
     ) -> Result<Channel, BackendError> {
+        let at = at_s.and_then(|at_s| self.clock_time(at_s));
         let (curve, law) = (self.curve, self.law);
         let manager = self
             .manager
@@ -608,8 +644,9 @@ impl<B: kira::backend::Backend> KiraBackend<B> {
         let mut length_s = None;
         let playing = match source {
             Source::Clip(bytes) => {
-                let (playing, length) =
-                    play_clip(&mut track, bytes, looping, mix.pitch, from_s, self.whole)?;
+                let (playing, length) = play_clip(
+                    &mut track, bytes, looping, mix.pitch, from_s, self.whole, at,
+                )?;
                 length_s = Some(length);
                 playing
             }
@@ -716,9 +753,23 @@ impl Effect for ReverbEffect {
     }
 }
 
+struct HeadphoneEffect(crate::HeadphoneDsp);
+
+impl Effect for HeadphoneEffect {
+    fn process(&mut self, input: &mut [Frame], dt: f64, _info: &Info) {
+        if !self.0.begin((1.0 / dt) as f32) {
+            return;
+        }
+        for frame in input {
+            [frame.left, frame.right] = self.0.frame([frame.left, frame.right]);
+        }
+    }
+}
+
 fn insert_effect(insert: &Insert) -> Box<dyn Effect> {
     match insert {
         Insert::CabSpeakers(cab) => Box::new(InsertEffect(cab.processor())),
+        Insert::Headphones(source) => Box::new(HeadphoneEffect(source.processor())),
     }
 }
 
@@ -745,7 +796,7 @@ impl<B: kira::backend::Backend + Send + 'static> Backend for KiraBackend<B> {
         mix: Mix,
         from_s: f64,
     ) -> Result<Channel, BackendError> {
-        self.start_channel(key, source, looping, mix, from_s, None, None)
+        self.start_channel(key, source, looping, mix, from_s, None, None, None)
     }
 
     fn play_inserted(
@@ -757,7 +808,7 @@ impl<B: kira::backend::Backend + Send + 'static> Backend for KiraBackend<B> {
         from_s: f64,
         insert: &Insert,
     ) -> Result<Channel, BackendError> {
-        self.start_channel(key, source, looping, mix, from_s, Some(insert), None)
+        self.start_channel(key, source, looping, mix, from_s, Some(insert), None, None)
     }
 
     fn renders_acoustics(&self) -> bool {
@@ -773,8 +824,18 @@ impl<B: kira::backend::Backend + Send + 'static> Backend for KiraBackend<B> {
         from_s: f64,
         insert: Option<&Insert>,
         acoustic: AcousticDsp,
+        at_s: Option<f64>,
     ) -> Result<Channel, BackendError> {
-        self.start_channel(key, source, looping, mix, from_s, insert, Some(acoustic))
+        self.start_channel(
+            key,
+            source,
+            looping,
+            mix,
+            from_s,
+            insert,
+            Some(acoustic),
+            at_s,
+        )
     }
 
     fn set_room(&mut self, room: Option<&hearken_acoustics::RoomRender>) {
@@ -788,6 +849,34 @@ impl<B: kira::backend::Backend + Send + 'static> Backend for KiraBackend<B> {
             0 => None,
             rate => Some(rate),
         }
+    }
+
+    fn play_scheduled(
+        &mut self,
+        key: &str,
+        source: Source,
+        looping: bool,
+        mix: Mix,
+        from_s: f64,
+        insert: Option<&Insert>,
+        at_s: f64,
+    ) -> Result<Channel, BackendError> {
+        self.start_channel(key, source, looping, mix, from_s, insert, None, Some(at_s))
+    }
+
+    fn clock_s(&self) -> Option<f64> {
+        let clock = self.clock.as_ref()?;
+        // Whole ticks and the fraction are read apart, so a read that
+        // straddles a tick reads again.
+        for _ in 0..4 {
+            let a = clock.time();
+            let b = clock.time();
+            if a.ticks == b.ticks {
+                return Some(b.ticks as f64 + b.fraction);
+            }
+        }
+        let t = clock.time();
+        Some(t.ticks as f64)
     }
 
     fn set_mix(&mut self, channel: Channel, mix: Mix, ramp_ms: u32) {

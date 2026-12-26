@@ -43,14 +43,39 @@ impl Inputs {
     }
 }
 
-/// The game's key file: `<config dir>/hearken/seal-keys/<package>.key`.
+/// The game's key file, `seal-keys/<package>.key` (see [`kept_file`]).
 pub fn key_file(package: &str) -> Option<PathBuf> {
-    Some(
-        dirs::config_dir()?
-            .join("hearken")
-            .join("seal-keys")
-            .join(format!("{package}.key")),
-    )
+    kept_file("seal-keys", package)
+}
+
+/// Where a game's key of this `kind` is kept: `<config dir>/hearken`, or on
+/// Windows `.hearken` in the home folder. A Store app, such as Claude
+/// Desktop, gives the programs it starts a config folder of its own, which
+/// goes when the app is uninstalled; a key made there would be lost. A key
+/// already in the config folder stays in use.
+pub fn kept_file(kind: &str, package: &str) -> Option<PathBuf> {
+    let home = if cfg!(windows) {
+        dirs::home_dir()
+    } else {
+        None
+    };
+    pick_file(dirs::config_dir(), home, kind, package)
+}
+
+fn pick_file(
+    config: Option<PathBuf>,
+    home: Option<PathBuf>,
+    kind: &str,
+    package: &str,
+) -> Option<PathBuf> {
+    let name = format!("{package}.key");
+    let old = config.map(|dir| dir.join("hearken").join(kind).join(&name));
+    match home {
+        Some(home) if !old.as_ref().is_some_and(|file| file.exists()) => {
+            Some(home.join(".hearken").join(kind).join(name))
+        }
+        _ => old,
+    }
 }
 
 /// The key a release of `project` is built with: `None` when the game does
@@ -250,6 +275,19 @@ mod tests {
         let mut out = Vec::new();
         let key = release_key_with(project, inputs, &mut out);
         (key, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn a_new_key_goes_in_the_home_folder_and_an_old_one_stays_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, home) = (dir.path().join("config"), dir.path().join("home"));
+        let pick = |home| pick_file(Some(config.clone()), home, "seal-keys", "my-game").unwrap();
+        let old = config.join("hearken/seal-keys/my-game.key");
+        let new = home.join(".hearken/seal-keys/my-game.key");
+        assert_eq!(pick(Some(home.clone())), new);
+        assert_eq!(pick(None), old);
+        write_private(&old, "k").unwrap();
+        assert_eq!(pick(Some(home.clone())), old);
     }
 
     #[test]

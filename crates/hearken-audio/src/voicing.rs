@@ -30,6 +30,9 @@ use std::sync::Arc;
 pub enum Insert {
     /// A radio through a cab's speakers: see [`CabSpeakers`].
     CabSpeakers(CabSpeakers),
+    /// One mono source at a listener-relative horizontal angle. Center the
+    /// ordinary panner and place unrelated sources on separate buses.
+    Headphones(crate::HeadphoneSource),
 }
 
 /// One shelf pair and its make-up gain: the cab's tone at one window state.

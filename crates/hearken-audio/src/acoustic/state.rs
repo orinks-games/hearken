@@ -326,6 +326,44 @@ fn refresh(
 }
 
 impl Audio {
+    /// A stationary listener may already have a room estimate by the time
+    /// the device opens. Send it before replaying any live loops.
+    pub(crate) fn acoustic_backend_opened(&mut self) {
+        if !self.backend.renders_acoustics() {
+            return;
+        }
+        let Some(st) = self.acoustic.as_ref() else {
+            return;
+        };
+        if let (Some(room), Some(scene)) = (st.room(), st.scene.as_ref()) {
+            self.backend
+                .set_room(Some(&room.render(scene.speed_of_sound())));
+        }
+        #[cfg(feature = "hrtf")]
+        self.load_hrtf(true);
+    }
+
+    /// The game stopped supplying a scene. Drop the old geometry and its
+    /// ambient voice, retaining the player's settings for the next scene.
+    pub(crate) fn leave_acoustic_scene(&mut self) {
+        let Some(st) = self.acoustic.as_mut() else {
+            return;
+        };
+        if st.scene.take().is_none() {
+            return;
+        }
+        st.room = None;
+        st.room_at = None;
+        st.sense_at = None;
+        st.cursor = 0;
+        st.carry = 0;
+        let sense = st.sense.take();
+        self.backend.set_room(None);
+        if let Some((_, sound)) = sense {
+            self.stop(sound, 200);
+        }
+    }
+
     /// Turns the acoustic path on with `settings`, or off with `None`.
     ///
     /// On, every positioned sound started from now on a bus in

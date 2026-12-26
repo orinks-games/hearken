@@ -1,0 +1,13 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "hearken-harbor-test",
+  "main": "live-worker.js",
+  "compatibility_date": "2026-05-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": false },
+  "durable_objects": {
+    "bindings": [{ "name": "WORLDS", "class_name": "HarborWorld" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["HarborWorld"] }]
+}

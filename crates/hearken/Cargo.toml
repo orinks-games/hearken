@@ -14,6 +14,8 @@ links = "hearken"
 default = ["kira", "testing", "visuals"]
 visuals = ["hearken-app/visuals"]
 kira = ["hearken-app/kira"]
+# Optional SOFA convolution for games using an acoustic scene.
+hrtf = ["kira", "hearken-app/hrtf"]
 # `hearken::Headless` and `hearken::testing`, for a game's own tests.
 testing = ["hearken-app/testing"]
 # `--agent-server`, the MCP server an agent plays the real game through. Turn
@@ -22,6 +24,9 @@ agent-server = ["hearken-app/agent-server"]
 # Discord Rich Presence for a game that gives `Game::discord` its
 # application ID: the "Playing ..." status, through Discord's local pipe.
 discord = ["hearken-app/discord"]
+# Apple Game Center (GameKit) on iPhone and iPad: `ctx.game_center` and
+# `hearken::game_center`.
+game-center = ["hearken-app/game-center"]
 # Internet radio: `hearken::radio::Stream`.
 radio = ["dep:hearken-radio"]
 # HE-AAC for radio, through Fraunhofer's FDK AAC; read the README's licence notes first.
@@ -36,16 +41,24 @@ voice-download = ["voice", "hearken-voice/download"]
 # Verified runs sent to the game's server: `ctx.online`, and connecting an
 # account from Settings. HTTPS through ureq.
 online = ["hearken-app/online"]
+live = ["online", "hearken-app/live"]
 
 # A released copy updating itself from wherever the game publishes it
 # (`Game::updates`): GitHub releases, any HTTPS host, or a source of the
 # game's own, with every update signed. HTTPS through ureq.
 update = ["hearken-app/update"]
 
+# Problem reports from the player, emailed to the developer through a relay
+# the game names (`Game::reports`), with the game log attached, and an offer
+# to report a crash at the next start. HTTPS through ureq.
+report = ["hearken-app/report"]
+
 [dependencies]
 hearken-app.workspace = true
 # `hearken::replay`: recording runs, and the rules a server replays them with.
 hearken-replay.workspace = true
+# `hearken::band`: a new song every run, played note by note.
+hearken-band.workspace = true
 hearken-radio = { workspace = true, optional = true }
 hearken-voice = { workspace = true, optional = true }
 # A direct dependency, so build.rs sees Prism's link arguments.

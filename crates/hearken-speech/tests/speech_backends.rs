@@ -5,8 +5,9 @@
 
 use hearken_speech::fakes::{FakeRegistry, FakeVoice};
 use hearken_speech::{
-    apply_speech_settings, pick_backend_gated, pick_event_backend, Speech, SpeechSettings,
-    SpeechSink, VoiceFeatures, EVENT_BACKEND, REFRESH_INTERVAL_S,
+    apply_speech_settings, event_voice_choice, main_backend_options, pick_backend_gated,
+    pick_event_backend, EventVoiceChoice, Speech, SpeechSettings, SpeechSink, VoiceFeatures,
+    EVENT_BACKEND, REFRESH_INTERVAL_S,
 };
 
 const SPEAKING: VoiceFeatures = VoiceFeatures::SPEAKING;
@@ -19,12 +20,46 @@ fn runtime(supported: bool) -> VoiceFeatures {
     }
 }
 
+/// The built-in voice's priority: one below the Narrator route's last resort.
+const BUILTIN_PRIORITY: i32 = hearken_speech::UIA_LAST_RESORT_PRIORITY - 1;
+
 fn narrator_off() -> bool {
     false
 }
 
 fn narrator_on() -> bool {
     true
+}
+
+/// Log lines at info level and above, per test thread: tests run on their
+/// own threads, so each reads only what it logged.
+struct ThreadLog;
+
+thread_local! {
+    static LOGGED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl log::Log for ThreadLog {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Info
+    }
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            LOGGED.with(|lines| lines.borrow_mut().push(record.args().to_string()));
+        }
+    }
+    fn flush(&self) {}
+}
+
+static THREAD_LOG: ThreadLog = ThreadLog;
+
+/// Start capturing this thread's log lines; returns a reader that drains
+/// them.
+fn capture_log() -> impl Fn() -> Vec<String> {
+    let _ = log::set_logger(&THREAD_LOG);
+    log::set_max_level(log::LevelFilter::Info);
+    LOGGED.with(|lines| lines.borrow_mut().clear());
+    || LOGGED.with(|lines| std::mem::take(&mut *lines.borrow_mut()))
 }
 
 fn spoken(lines: &[(&str, bool)]) -> Vec<(String, bool)> {
@@ -161,6 +196,41 @@ fn test_narrator_route_used_when_nothing_else_can_speak() {
     ]);
     let picked = pick_backend_gated(&ctx, None, narrator_on);
     assert_eq!(picked.unwrap().name(), "UIA");
+}
+
+#[test]
+fn test_clipboard_is_never_chosen_automatically() {
+    // Prism's Clipboard backend registers at priority 0 ahead of No Speech
+    // and is usable wherever there is a clipboard. Chosen, it would copy
+    // every line over the player's clipboard and say nothing.
+    let ctx = FakeRegistry::new(vec![
+        FakeVoice::new("Speech Dispatcher", 97, runtime(false)),
+        FakeVoice::new("Clipboard", 0, SPEAKING),
+        FakeVoice::new("No Speech", 0, SPEAKING),
+        FakeVoice::new("Genny", BUILTIN_PRIORITY, SPEAKING),
+    ]);
+    assert_eq!(picked_name(&ctx, None).as_deref(), Some("Genny"));
+    assert_eq!(
+        picked_name(&ctx, Some("Clipboard")).as_deref(),
+        Some("Clipboard")
+    );
+}
+
+#[test]
+fn test_no_speech_is_never_chosen_automatically() {
+    // Prism 0.1.6 registers No Speech at priority 0, above the built-in
+    // voice. Picked automatically, a machine with nothing else goes silent.
+    let ctx = FakeRegistry::new(vec![
+        FakeVoice::new("No Speech", 0, SPEAKING),
+        FakeVoice::new("Genny", BUILTIN_PRIORITY, SPEAKING),
+    ]);
+    assert_eq!(picked_name(&ctx, None).as_deref(), Some("Genny"));
+    assert_eq!(
+        picked_name(&ctx, Some("No Speech")).as_deref(),
+        Some("No Speech")
+    );
+    let alone = FakeRegistry::new(vec![FakeVoice::new("No Speech", 0, SPEAKING)]);
+    assert!(picked_name(&alone, None).is_none());
 }
 
 #[test]
@@ -423,6 +493,24 @@ fn test_event_backend_options_lists_software_voices_by_priority() {
 }
 
 #[test]
+fn test_event_backend_options_leave_out_the_silent_backends() {
+    // Prism 0.1.6's No Speech and Clipboard accept rate and voice calls, so
+    // they looked like software voices. Offered, a saved event voice that is
+    // not on the machine fell back to No Speech and every road line went
+    // silent.
+    let ctx = FakeRegistry::new(vec![
+        FakeVoice::new("Speech Dispatcher", 97, runtime(false)),
+        FakeVoice::new("Clipboard", 0, ADJUSTABLE),
+        FakeVoice::new("No Speech", 0, ADJUSTABLE),
+        FakeVoice::new("Genny", BUILTIN_PRIORITY, ADJUSTABLE),
+    ]);
+    let mut s = speech_on(&ctx, "Genny");
+    assert!(s.event_backend_options().is_empty());
+    s.select_event_backend(Some("SAPI"));
+    assert!(!s.has_separate_event_voice());
+}
+
+#[test]
 fn test_select_event_backend_switches_and_clears() {
     let ctx = multi_voice_ctx();
     let mut s = speech_on(&ctx, "NVDA");
@@ -430,11 +518,10 @@ fn test_select_event_backend_switches_and_clears() {
     assert_eq!(s.event_backend_name(), "OneCore");
     s.select_event_backend(None); // back to the main voice
     assert_eq!(s.event_backend_name(), "none");
-    // Asking for the main voice by name is not a real separate option, so the
-    // preference falls back to the best available one (None is how you pick
-    // the main voice for events).
+    // Asking for the main voice by name shares the main voice: the player
+    // chose that voice for both.
     s.select_event_backend(Some("NVDA"));
-    assert_eq!(s.event_backend_name(), "OneCore");
+    assert_eq!(s.event_backend_name(), "none");
 }
 
 #[test]
@@ -879,4 +966,525 @@ fn test_event_voice_report_asks_the_voice_events_use() {
         None,
         "an older NVDA cannot tell"
     );
+}
+
+// -- choosing the main voice ----------------------------------------------------
+
+/// Every kind of backend a Windows registry holds, in Prism's order, with
+/// NVDA running and JAWS closed.
+fn every_kind_registry() -> FakeRegistry {
+    FakeRegistry::new(vec![
+        FakeVoice::new("NVDA", 103, SPEAKING),
+        FakeVoice::new("JAWS", 100, runtime(false)),
+        FakeVoice::new("OneCore", 98, ADJUSTABLE),
+        FakeVoice::new("SAPI", 97, ADJUSTABLE),
+        FakeVoice::new("UIA", 97, SPEAKING),
+        FakeVoice::new("Clipboard", 0, SPEAKING),
+        FakeVoice::new("No Speech", 0, SPEAKING),
+        FakeVoice::new("Genny", BUILTIN_PRIORITY, ADJUSTABLE),
+    ])
+}
+
+#[test]
+fn main_backend_options_rank_usable_voices_like_the_automatic_pick() {
+    let ctx = every_kind_registry();
+    // JAWS is closed, Clipboard and No Speech are never offered, and UIA
+    // waits for Narrator.
+    assert_eq!(
+        main_backend_options(&ctx, narrator_off),
+        vec!["NVDA", "OneCore", "SAPI", "Genny"]
+    );
+    // With Narrator up, UIA ranks where the automatic pick puts it: last
+    // before the built-in voice.
+    assert_eq!(
+        main_backend_options(&ctx, narrator_on),
+        vec!["NVDA", "OneCore", "SAPI", "UIA", "Genny"]
+    );
+    // The first option is always what automatic binds.
+    assert_eq!(picked_name(&ctx, None).as_deref(), Some("NVDA"));
+}
+
+#[test]
+fn main_backend_options_are_registry_names() {
+    // The macOS VoiceOver stand-in registers as "VoiceOver" and calls
+    // itself "VoiceOver (macOS)". The option must be the name a saved
+    // choice is looked up by, and choosing it must bind that voice.
+    let ctx = FakeRegistry::new(vec![
+        FakeVoice::renamed("VoiceOver", "VoiceOver (macOS)", 100, SPEAKING),
+        FakeVoice::new("AVSpeech", 90, ADJUSTABLE),
+    ]);
+    assert_eq!(
+        main_backend_options(&ctx, narrator_off),
+        vec!["VoiceOver", "AVSpeech"]
+    );
+    let mut s = Speech::with_registry(Box::new(ctx), None);
+    assert_eq!(s.main_backend_options(), vec!["VoiceOver", "AVSpeech"]);
+    s.select_main_backend(Some("AVSpeech"));
+    assert_eq!(s.backend_name(), "AVSpeech");
+    s.select_main_backend(Some("VoiceOver"));
+    assert_eq!(s.backend_name(), "VoiceOver (macOS)");
+    // A probe keeps it: nothing to switch.
+    assert!(!s.refresh());
+    assert_eq!(s.backend_name(), "VoiceOver (macOS)");
+}
+
+#[test]
+fn main_backend_options_do_not_depend_on_the_bound_voice() {
+    let ctx = every_kind_registry();
+    let on_nvda = speech_on(&ctx, "NVDA");
+    let on_sapi = speech_on(&ctx, "SAPI");
+    assert_eq!(
+        on_nvda.main_backend_options(),
+        on_sapi.main_backend_options()
+    );
+    assert!(Speech::disabled().main_backend_options().is_empty());
+}
+
+#[test]
+fn a_narrator_preference_is_ignored_while_narrator_is_closed() {
+    let ctx = every_kind_registry();
+    let off = pick_backend_gated(&ctx, Some("UIA"), narrator_off).unwrap();
+    assert_eq!(off.name(), "NVDA");
+    let on = pick_backend_gated(&ctx, Some("UIA"), narrator_on).unwrap();
+    assert_eq!(on.name(), "UIA");
+}
+
+#[test]
+fn a_chosen_main_voice_binds_and_automatic_returns() {
+    let ctx = every_kind_registry();
+    let mut s = Speech::with_registry(Box::new(ctx), None);
+    assert_eq!(s.backend_name(), "NVDA");
+    s.select_main_backend(Some("Genny"));
+    assert_eq!(s.backend_name(), "Genny");
+    s.select_main_backend(Some("SAPI"));
+    assert_eq!(s.backend_name(), "SAPI");
+    s.select_main_backend(None);
+    assert_eq!(s.backend_name(), "NVDA");
+}
+
+#[test]
+fn a_chosen_voice_that_appears_later_is_bound_by_refresh() {
+    // JAWS chosen while closed: the automatic pick speaks meanwhile, and the
+    // health check binds JAWS once it starts.
+    let ctx = every_kind_registry();
+    let mut s = Speech::with_registry(Box::new(ctx.clone()), None);
+    s.select_main_backend(Some("JAWS"));
+    assert_eq!(s.backend_name(), "NVDA");
+    ctx.voice("JAWS").unwrap().set_runtime_supported(true);
+    assert!(s.refresh());
+    assert_eq!(s.backend_name(), "JAWS");
+}
+
+#[test]
+fn a_chosen_voice_that_cannot_speak_warns_once_per_change() {
+    let ctx = every_kind_registry();
+    let mut s = Speech::with_registry(Box::new(ctx.clone()), None);
+    let logged = capture_log();
+    s.select_main_backend(Some("JAWS"));
+    for _ in 0..4 {
+        s.poll(REFRESH_INTERVAL_S);
+    }
+    let fallback = "Requested speech backend JAWS is not usable; falling back to automatic choice";
+    let lines = logged();
+    assert_eq!(
+        lines.iter().filter(|line| *line == fallback).count(),
+        1,
+        "{lines:?}"
+    );
+    // JAWS starts: bound, and said so once.
+    ctx.voice("JAWS").unwrap().set_runtime_supported(true);
+    for _ in 0..3 {
+        s.poll(REFRESH_INTERVAL_S);
+    }
+    assert_eq!(s.backend_name(), "JAWS");
+    let lines = logged();
+    let back = "Requested speech backend JAWS is usable again; using it";
+    assert_eq!(
+        lines.iter().filter(|line| *line == back).count(),
+        1,
+        "{lines:?}"
+    );
+    // It closes again: one more warning, not one per probe.
+    ctx.voice("JAWS").unwrap().set_runtime_supported(false);
+    for _ in 0..3 {
+        s.poll(REFRESH_INTERVAL_S);
+    }
+    assert_eq!(s.backend_name(), "NVDA");
+    let lines = logged();
+    assert_eq!(
+        lines.iter().filter(|line| *line == fallback).count(),
+        1,
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn an_unavailable_event_voice_is_logged_once_and_retried_each_probe() {
+    // Only the built-in voice speaks; the saved event voice, SAPI, is
+    // registered but cannot. The built-in voice is the player's main voice,
+    // so SAPI recovering later cannot take that over.
+    let ctx = FakeRegistry::new(vec![
+        FakeVoice::new("SAPI", 97, runtime(false)),
+        FakeVoice::new("Genny", BUILTIN_PRIORITY, ADJUSTABLE),
+    ]);
+    let sapi = ctx.voice("SAPI").unwrap().clone();
+    let logged = capture_log();
+    let mut s = Speech::with_registry(Box::new(ctx), None);
+    s.select_main_backend(Some("Genny"));
+    s.select_event_backend(Some("SAPI"));
+    assert!(!s.has_separate_event_voice());
+    for _ in 0..4 {
+        s.poll(REFRESH_INTERVAL_S);
+    }
+    // A settings change asking for the same voice is not logged again.
+    s.select_event_backend(Some("SAPI"));
+    let lines = logged();
+    let unavailable = "Event speech backend SAPI not available; events use the main voice";
+    assert_eq!(
+        lines.iter().filter(|line| *line == unavailable).count(),
+        1,
+        "{lines:?}"
+    );
+    // SAPI recovers: bound at the next probe, with no focus change.
+    sapi.set_runtime_supported(true);
+    s.poll(REFRESH_INTERVAL_S);
+    assert_eq!(s.event_backend_name(), "SAPI");
+    // Lost again: logged once more, not once per probe.
+    sapi.set_runtime_supported(false);
+    s.select_event_backend(Some("SAPI"));
+    for _ in 0..3 {
+        s.poll(REFRESH_INTERVAL_S);
+    }
+    let lines = logged();
+    assert_eq!(
+        lines.iter().filter(|line| *line == unavailable).count(),
+        1,
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn an_event_voice_naming_the_main_voice_shares_it_until_the_main_voice_moves() {
+    // No screen reader: OneCore is the automatic main voice, SAPI events.
+    let ctx = FakeRegistry::new(vec![
+        FakeVoice::new("NVDA", 103, runtime(false)),
+        FakeVoice::new("OneCore", 98, ADJUSTABLE),
+        FakeVoice::new("SAPI", 97, ADJUSTABLE),
+    ]);
+    let mut s = Speech::with_registry(Box::new(ctx), None);
+    assert_eq!(s.backend_name(), "OneCore");
+    assert_eq!(s.event_backend_name(), "SAPI");
+    // The player makes SAPI the main voice: events share it rather than
+    // hopping to OneCore.
+    s.select_main_backend(Some("SAPI"));
+    assert_eq!(s.backend_name(), "SAPI");
+    assert!(!s.has_separate_event_voice());
+    // A probe with nothing changed keeps sharing.
+    assert!(!s.refresh());
+    assert!(!s.has_separate_event_voice());
+    // Back to automatic: the separate SAPI event voice returns.
+    s.select_main_backend(None);
+    assert_eq!(s.backend_name(), "OneCore");
+    assert_eq!(s.event_backend_name(), "SAPI");
+}
+
+#[test]
+fn event_voice_choice_table() {
+    let options = ["OneCore".to_string(), "SAPI".to_string()];
+    let separate = |name: &str| EventVoiceChoice::Separate(name.to_string());
+    let cases: [(Option<&str>, &str, &[String], EventVoiceChoice); 7] = [
+        (None, "NVDA", &options, EventVoiceChoice::Shared),
+        (Some(""), "NVDA", &options, EventVoiceChoice::Shared),
+        (Some("SAPI"), "SAPI", &[], EventVoiceChoice::Shared),
+        (Some("SAPI"), "NVDA", &options, separate("SAPI")),
+        (Some("OneCore"), "NVDA", &options, separate("OneCore")),
+        // Not on this machine: the first option stands in.
+        (Some("AVSpeech"), "NVDA", &options, separate("OneCore")),
+        // Nothing to stand in: asked for as is, and bound only if it can be.
+        (Some("AVSpeech"), "NVDA", &[], separate("AVSpeech")),
+    ];
+    for (preference, main, options, expected) in cases {
+        assert_eq!(
+            event_voice_choice(preference, main, options),
+            expected,
+            "{preference:?} with main {main}"
+        );
+    }
+}
+
+#[test]
+fn apply_speech_settings_keeps_an_event_voice_that_is_the_main_voice() {
+    let ctx = FakeRegistry::new(vec![
+        FakeVoice::new("OneCore", 98, ADJUSTABLE),
+        FakeVoice::new("SAPI", 97, ADJUSTABLE),
+    ]);
+    let mut s = Speech::with_registry(Box::new(ctx), Some("SAPI".to_string()));
+    let mut settings = SpeechSettings {
+        separate_event_voice: true,
+        event_backend: "SAPI".to_string(),
+        ..Default::default()
+    };
+    apply_speech_settings(&mut s, &mut settings);
+    assert_eq!(s.backend_name(), "SAPI");
+    assert!(!s.has_separate_event_voice());
+    assert_eq!(settings.event_backend, "SAPI");
+}
+
+#[test]
+fn event_pan_routes_only_event_speech_through_speak_to_memory_when_off_center() {
+    let pannable = VoiceFeatures {
+        supports_speak_to_memory: true,
+        ..ADJUSTABLE
+    };
+    let nvda = FakeVoice::new("NVDA", 100, SPEAKING);
+    let sapi = FakeVoice::new("SAPI", 97, pannable);
+    let ctx = FakeRegistry::new(vec![nvda.clone(), sapi.clone()]);
+    let mut s = Speech::with_registry(Box::new(ctx), None);
+    s.set_panned_player(hearken_speech::pan::PannedPlayer::offline(16_000));
+
+    assert!(s.event_supports_pan());
+
+    // Center (0.0) stays on direct speak() and does not call speak_to_memory.
+    s.set_event_pan(0.0);
+    s.say_event("Center callout", false);
+    assert_eq!(sapi.spoken(), vec![("Center callout".to_string(), false)]);
+    assert!(sapi.state().spoken_to_memory.is_empty());
+
+    // Pan left (-1.0): event speech synthesizes to memory and pans hard left,
+    // while main speech still goes directly to NVDA.
+    s.set_event_pan(-1.0);
+    s.say("Menu item", true);
+    s.say_event("Curve ahead", true);
+    assert_eq!(nvda.spoken(), vec![("Menu item".to_string(), true)]);
+    assert_eq!(sapi.state().spoken_to_memory, vec!["Curve ahead"]);
+    let left_frames = s.panned_player().unwrap().take_frames();
+    assert_eq!(left_frames.len(), 4);
+    assert!(left_frames
+        .iter()
+        .all(|[l, r]| (*l - 0.5).abs() < 1e-5 && r.abs() < 1e-5));
+
+    // Pan right (+1.0): frames go exclusively to the right channel.
+    s.set_event_pan(1.0);
+    s.say_event("Scale open", false);
+    let right_frames = s.panned_player().unwrap().take_frames();
+    assert_eq!(right_frames.len(), 4);
+    assert!(right_frames
+        .iter()
+        .all(|[l, r]| l.abs() < 1e-5 && (*r - 0.5).abs() < 1e-5));
+}
+
+#[test]
+fn event_pan_falls_back_to_direct_speak_when_speak_to_memory_fails() {
+    let pannable = VoiceFeatures {
+        supports_speak_to_memory: true,
+        ..ADJUSTABLE
+    };
+    let nvda = FakeVoice::new("NVDA", 100, SPEAKING);
+    let sapi = FakeVoice::new("SAPI", 97, pannable);
+    sapi.state_mut().fail_speak_to_memory = true;
+    let ctx = FakeRegistry::new(vec![nvda, sapi.clone()]);
+    let mut s = Speech::with_registry(Box::new(ctx), None);
+    s.set_panned_player(hearken_speech::pan::PannedPlayer::offline(16_000));
+
+    s.set_event_pan(-0.6);
+    s.say_event("Fallback event", false);
+    assert_eq!(sapi.spoken(), vec![("Fallback event".to_string(), false)]);
+}
+
+#[test]
+fn event_pan_stop_and_voice_report_track_panned_playback() {
+    let pannable = VoiceFeatures {
+        supports_speak_to_memory: true,
+        ..ADJUSTABLE
+    };
+    let nvda = FakeVoice::new("NVDA", 100, SPEAKING);
+    let sapi = FakeVoice::new("SAPI", 97, pannable);
+    sapi.set_speaking_report(Some(false));
+    let ctx = FakeRegistry::new(vec![nvda, sapi]);
+    let mut s = Speech::with_registry(Box::new(ctx), None);
+    s.set_panned_player(hearken_speech::pan::PannedPlayer::offline(16_000));
+
+    s.set_event_pan(0.5);
+    s.say_event("Approaching exit", false);
+    assert_eq!(s.event_voice_report().map(|r| r.speaking), Some(true));
+
+    s.stop_event();
+    assert_eq!(s.event_voice_report().map(|r| r.speaking), Some(false));
+}
+
+#[test]
+fn event_pan_preview_speaks_panned_and_reports_unsupported_when_unavailable() {
+    let pannable = VoiceFeatures {
+        supports_speak_to_memory: true,
+        ..ADJUSTABLE
+    };
+    let nvda = FakeVoice::new("NVDA", 100, SPEAKING);
+    let sapi = FakeVoice::new("SAPI", 97, pannable);
+    let ctx = FakeRegistry::new(vec![nvda.clone(), sapi.clone()]);
+    let mut s = Speech::with_registry(Box::new(ctx), None);
+    s.set_panned_player(hearken_speech::pan::PannedPlayer::offline(16_000));
+
+    s.set_event_pan(-1.0);
+    assert!(s.say_adjustment_preview("event_speech_pan", "Left 100 percent", true));
+    assert_eq!(sapi.state().spoken_to_memory, vec!["Left 100 percent"]);
+    let frames = s.panned_player().unwrap().take_frames();
+    assert!(frames.iter().all(|[l, r]| *l > 0.4 && r.abs() < 1e-5));
+
+    // When the active event voice does not support speak_to_memory, preview returns false.
+    let plain_sapi = FakeVoice::new("SAPI", 97, ADJUSTABLE);
+    let ctx2 = FakeRegistry::new(vec![nvda, plain_sapi]);
+    let mut s2 = Speech::with_registry(Box::new(ctx2), None);
+    assert!(!s2.event_supports_pan());
+    assert!(!s2.say_adjustment_preview("event_speech_pan", "Center", true));
+}
+
+#[test]
+fn shutdown_stops_voices_and_honors_leak_on_shutdown() {
+    use hearken_speech::backend::SpeechError;
+    use hearken_speech::{BackendId, VoiceBackend, VoiceRegistry};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct DropTrackingRegistry {
+        inner: FakeRegistry,
+        leak: bool,
+        registry_drops: Arc<AtomicUsize>,
+        voice_drops: Arc<AtomicUsize>,
+    }
+
+    struct DropTrackingVoice {
+        inner: Box<dyn VoiceBackend>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for DropTrackingVoice {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl VoiceBackend for DropTrackingVoice {
+        fn name(&self) -> String {
+            self.inner.name()
+        }
+        fn features(&self) -> VoiceFeatures {
+            self.inner.features()
+        }
+        fn output(&mut self, text: &str, interrupt: bool) -> Result<(), SpeechError> {
+            self.inner.output(text, interrupt)
+        }
+        fn speak(&mut self, text: &str, interrupt: bool) -> Result<(), SpeechError> {
+            self.inner.speak(text, interrupt)
+        }
+        fn braille(&mut self, text: &str) -> Result<(), SpeechError> {
+            self.inner.braille(text)
+        }
+        fn stop(&mut self) -> Result<(), SpeechError> {
+            self.inner.stop()
+        }
+        fn set_rate(&mut self, rate: f64) -> Result<(), SpeechError> {
+            self.inner.set_rate(rate)
+        }
+        fn set_pitch(&mut self, pitch: f64) -> Result<(), SpeechError> {
+            self.inner.set_pitch(pitch)
+        }
+        fn set_volume(&mut self, volume: f64) -> Result<(), SpeechError> {
+            self.inner.set_volume(volume)
+        }
+        fn voices_count(&self) -> Result<usize, SpeechError> {
+            self.inner.voices_count()
+        }
+        fn voice_name(&self, index: usize) -> Result<String, SpeechError> {
+            self.inner.voice_name(index)
+        }
+        fn set_voice(&mut self, index: usize) -> Result<(), SpeechError> {
+            self.inner.set_voice(index)
+        }
+    }
+
+    impl Drop for DropTrackingRegistry {
+        fn drop(&mut self) {
+            self.registry_drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl VoiceRegistry for DropTrackingRegistry {
+        fn backend_count(&self) -> usize {
+            self.inner.backend_count()
+        }
+        fn id_at(&self, index: usize) -> Option<BackendId> {
+            self.inner.id_at(index)
+        }
+        fn id_by_name(&self, name: &str) -> Option<BackendId> {
+            self.inner.id_by_name(name)
+        }
+        fn name_of(&self, id: BackendId) -> Option<String> {
+            self.inner.name_of(id)
+        }
+        fn priority_of(&self, id: BackendId) -> i32 {
+            self.inner.priority_of(id)
+        }
+        fn acquire(&self, id: BackendId) -> Result<Box<dyn VoiceBackend>, SpeechError> {
+            Ok(Box::new(DropTrackingVoice {
+                inner: self.inner.acquire(id)?,
+                drops: Arc::clone(&self.voice_drops),
+            }))
+        }
+        fn leak_on_shutdown(&self) -> bool {
+            self.leak
+        }
+    }
+
+    // When `leak_on_shutdown` is true (Windows Prism), shutdown still stops
+    // both voices and clears availability, without dropping the native
+    // registry or backend handles (preventing sapi.dll release crashes).
+    let stoppable_main = VoiceFeatures {
+        supports_stop: true,
+        ..SPEAKING
+    };
+    let stoppable_event = VoiceFeatures {
+        supports_stop: true,
+        ..ADJUSTABLE
+    };
+    let nvda = FakeVoice::new("NVDA", 100, stoppable_main);
+    let sapi = FakeVoice::new("SAPI", 97, stoppable_event);
+    let reg_drops = Arc::new(AtomicUsize::new(0));
+    let voice_drops = Arc::new(AtomicUsize::new(0));
+    let ctx = DropTrackingRegistry {
+        inner: FakeRegistry::new(vec![nvda.clone(), sapi.clone()]),
+        leak: true,
+        registry_drops: Arc::clone(&reg_drops),
+        voice_drops: Arc::clone(&voice_drops),
+    };
+    let mut s = Speech::with_registry(Box::new(ctx), None);
+    let drops_before = voice_drops.load(Ordering::SeqCst);
+    s.shutdown();
+    assert!(!s.available());
+    assert!(nvda.state().stop_calls >= 1);
+    assert!(sapi.state().stop_calls >= 1);
+    assert_eq!(reg_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(voice_drops.load(Ordering::SeqCst), drops_before);
+
+    // When `leak_on_shutdown` is false (non-Windows and fakes), shutdown
+    // drops both voices and the registry normally.
+    let nvda2 = FakeVoice::new("NVDA", 100, stoppable_main);
+    let sapi2 = FakeVoice::new("SAPI", 97, stoppable_event);
+    let reg_drops2 = Arc::new(AtomicUsize::new(0));
+    let voice_drops2 = Arc::new(AtomicUsize::new(0));
+    let ctx2 = DropTrackingRegistry {
+        inner: FakeRegistry::new(vec![nvda2.clone(), sapi2.clone()]),
+        leak: false,
+        registry_drops: Arc::clone(&reg_drops2),
+        voice_drops: Arc::clone(&voice_drops2),
+    };
+    let mut s2 = Speech::with_registry(Box::new(ctx2), None);
+    let drops_before2 = voice_drops2.load(Ordering::SeqCst);
+    s2.shutdown();
+    assert!(!s2.available());
+    assert!(nvda2.state().stop_calls >= 1);
+    assert!(sapi2.state().stop_calls >= 1);
+    assert_eq!(reg_drops2.load(Ordering::SeqCst), 1);
+    assert_eq!(voice_drops2.load(Ordering::SeqCst), drops_before2 + 2);
 }

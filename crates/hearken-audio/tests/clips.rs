@@ -82,20 +82,26 @@ fn a_sound_pack_gives_the_same_sounds_as_the_folder_it_was_made_from() {
     std::fs::write(sounds.join("ui/menu_move.wav"), b"RIFF-ish").unwrap();
     std::fs::write(sounds.join("door.ogg"), b"OggS").unwrap();
     let pak = dir.path().join(hearken_pack::FILE_NAME);
-    let key = hearken_pack::new_key().unwrap();
-    hearken_pack::write(&sounds, &pak, &key).unwrap();
+    for grouped in [false, true] {
+        let key = hearken_pack::new_key().unwrap();
+        if grouped {
+            hearken_pack::write_grouped(&sounds, &pak, &key, &[7; 32]).unwrap();
+        } else {
+            hearken_pack::write(&sounds, &pak, &key).unwrap();
+        }
 
-    let mut loose = LooseClips::at(&sounds);
-    let mut packed = PackedClips::open(&pak, &key).unwrap();
-    for name in ["ui/menu_move", "door", "ui/nothing"] {
-        assert_eq!(packed.load(name), loose.load(name), "{name}");
+        let mut loose = LooseClips::at(&sounds);
+        let mut packed = PackedClips::open(&pak, &key).unwrap();
+        for name in ["ui/menu_move", "door", "ui/nothing"] {
+            assert_eq!(packed.load(name), loose.load(name), "{name}");
+        }
+        // A Windows-style key finds the sound on every platform.
+        assert_eq!(
+            packed.load("ui\\menu_move").as_deref(),
+            Some(&b"RIFF-ish"[..])
+        );
+        assert!(PackedClips::open(&pak, &hearken_pack::new_key().unwrap()).is_err());
     }
-    // A Windows-style key finds the sound on every platform.
-    assert_eq!(
-        packed.load("ui\\menu_move").as_deref(),
-        Some(&b"RIFF-ish"[..])
-    );
-    assert!(PackedClips::open(&pak, &hearken_pack::new_key().unwrap()).is_err());
 }
 
 /// A game folder with a loose `sounds` folder, an override folder named by

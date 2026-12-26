@@ -77,6 +77,35 @@ pub trait Backend: Send {
         self.play_from(key, source, looping, mix, from_s)
     }
 
+    /// Starts `source` as [`Backend::play_inserted`] (with `insert`) or
+    /// [`Backend::play_from`] (without) would, but silent until `at_s` on
+    /// the backend's clock ([`Backend::clock_s`]), then from that sample
+    /// on. A backend with no clock starts it at once, which is the default.
+    #[allow(clippy::too_many_arguments)]
+    fn play_scheduled(
+        &mut self,
+        key: &str,
+        source: Source,
+        looping: bool,
+        mix: Mix,
+        from_s: f64,
+        insert: Option<&Insert>,
+        at_s: f64,
+    ) -> Result<Channel, BackendError> {
+        let _ = at_s;
+        match insert {
+            Some(insert) => self.play_inserted(key, source, looping, mix, from_s, insert),
+            None => self.play_from(key, source, looping, mix, from_s),
+        }
+    }
+
+    /// Seconds of sound the backend has mixed since it opened, to the
+    /// sample, as [`Backend::play_scheduled`] counts them. `None` for a
+    /// backend with no clock, which is the default.
+    fn clock_s(&self) -> Option<f64> {
+        None
+    }
+
     /// Whether this backend runs [`AcousticDsp`] inserts
     /// ([`Backend::play_acoustic`]) and a shared reverb
     /// ([`Backend::set_room`]). When it does not, which is the default, the
@@ -100,8 +129,12 @@ pub trait Backend: Send {
         from_s: f64,
         insert: Option<&Insert>,
         acoustic: AcousticDsp,
+        at_s: Option<f64>,
     ) -> Result<Channel, BackendError> {
         drop(acoustic);
+        if let Some(at_s) = at_s {
+            return self.play_scheduled(key, source, looping, mix, from_s, insert, at_s);
+        }
         match insert {
             Some(insert) => self.play_inserted(key, source, looping, mix, from_s, insert),
             None if from_s > 0.0 => self.play_from(key, source, looping, mix, from_s),

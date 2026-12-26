@@ -57,7 +57,7 @@ fn speech_rate_moves_by_five_percent_clamps_and_reaches_the_voice() {
         h.spoken(),
         [
             "Settings.".to_string(),
-            format!("Speech rate: 50 percent. 1 of {}.", settings_count(15))
+            format!("Speech rate: 50 percent. 1 of {}.", settings_count(17))
         ]
     );
     h.press(Key::Right);
@@ -78,7 +78,7 @@ fn the_new_rate_is_read_back_through_the_voice_it_changed() {
     let mut h = over_root(SettingsScreen::<TestGame>::new());
     h.clear();
     h.press(Key::Right);
-    let line = format!("Speech rate: 55 percent. 1 of {}.", settings_count(15));
+    let line = format!("Speech rate: 55 percent. 1 of {}.", settings_count(17));
     assert_eq!(
         h.speech.borrow().previews(),
         [("speech_rate".to_string(), line.to_string(), true)]
@@ -105,7 +105,7 @@ fn without_a_voice_that_can_change_rate_there_is_no_rate_row() {
         capture.borrow().main_lines(),
         [
             "Settings.".to_string(),
-            format!("Speech voice: automatic. 1 of {}.", settings_count(14))
+            format!("Speech voice: automatic. 1 of {}.", settings_count(16))
         ]
     );
 }
@@ -128,7 +128,7 @@ fn the_menu_positions_row_toggles_on_enter_left_and_right_and_reads_back_once() 
         h.spoken(),
         [
             "Menu positions: off.".to_string(),
-            format!("Menu positions: on. 12 of {}.", settings_count(15)),
+            format!("Menu positions: on. 12 of {}.", settings_count(17)),
             "Menu positions: off.".to_string()
         ]
     );
@@ -204,21 +204,71 @@ fn settings_open_the_shortcut_screens_and_turn_the_controller_off_and_on() {
     h.press(Key::Return);
     assert_eq!(h.app.top_name(), "bindings");
     h.press(Key::Escape);
-    h.press(Key::Down); // Controller, right after Controller buttons
+    h.press(Key::Down); // Controller keys, right after Controller buttons
+    h.press(Key::Return);
+    assert_eq!(h.app.top_name(), "pad_keys");
+    h.press(Key::Escape);
+    h.press(Key::Down); // Controller, right after Controller keys
     h.clear();
     h.press(Key::Return);
     assert_eq!(
         h.spoken(),
         [format!(
             "Controller: off. {} of {}.",
-            settings_count(15),
-            settings_count(15)
+            settings_count(16),
+            settings_count(17)
         )]
     );
     assert!(!h.app.ctx.settings.controller.enabled);
     assert!(!h.app.ctx.controller.enabled());
     h.press(Key::Right);
     assert!(h.app.ctx.controller.enabled());
+}
+
+#[test]
+fn the_rumble_row_turns_rumble_off_and_on_with_a_buzz_on_the_way_back() {
+    let mut h = over_root(SettingsScreen::<TestGame>::new());
+    let motors = h.connect_pad();
+    h.press(Key::R);
+    h.clear();
+    h.press(Key::Return);
+    assert_eq!(
+        h.spoken(),
+        [format!(
+            "Rumble: off. {} of {}.",
+            settings_count(17),
+            settings_count(17)
+        )]
+    );
+    assert!(!h.app.ctx.settings.controller.rumble);
+    assert_eq!(
+        h.app.ctx.controller.rumble_state(),
+        hearken_app::rumble::RumbleState::Off
+    );
+    h.clear();
+    motors.borrow_mut().clear();
+    h.press(Key::Right);
+    assert_eq!(
+        h.spoken(),
+        [format!(
+            "Rumble: on. {} of {}.",
+            settings_count(17),
+            settings_count(17)
+        )]
+    );
+    assert!(h.app.ctx.settings.controller.rumble);
+    assert!(
+        h.rumbles().contains(&"blip".to_string()),
+        "{:?}",
+        h.rumbles()
+    );
+    assert!(
+        motors
+            .borrow()
+            .iter()
+            .any(|call| matches!(call, hearken_app::controller::fakes::MotorCall::Run { .. })),
+        "turning rumble on is felt"
+    );
 }
 
 struct Bare;
@@ -241,7 +291,7 @@ fn a_game_with_nothing_to_rebind_gets_no_shortcut_rows() {
         h.spoken(),
         [
             "Settings.".to_string(),
-            format!("Speech rate: 50 percent. 1 of {}.", settings_count(11))
+            format!("Speech rate: 50 percent. 1 of {}.", settings_count(13))
         ]
     );
 }
@@ -265,7 +315,7 @@ fn speech_voice_steps_through_the_built_in_voices_and_back_to_automatic() {
         h.spoken(),
         [format!(
             "Speech volume: 100 percent. 3 of {}.",
-            settings_count(16)
+            settings_count(18)
         )]
     );
     h.clear();
