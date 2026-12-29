@@ -76,3 +76,23 @@ void hk_lifecycle_observe_session(void (*foreground_changed)(int32_t)) {
                         usingBlock:^(__unused NSNotification *note) { foreground_changed(1); }];
     });
 }
+
+// Open a page in the player's browser; 1 when iOS takes it. SDL's own
+// SDL_OpenURL calls the one-argument openURL:, which iOS 18 and later
+// refuse for apps built with a recent SDK.
+int32_t hk_open_url(const char *address) {
+    NSString *text = [NSString stringWithUTF8String:address];
+    NSURL *url = text == nil ? nil : [NSURL URLWithString:text];
+    UIApplication *app = UIApplication.sharedApplication;
+    if (url == nil || ![app canOpenURL:url]) {
+        return 0;
+    }
+    [app openURL:url
+                  options:@{}
+        completionHandler:^(BOOL opened) {
+            if (!opened) {
+                NSLog(@"Hearken: iOS did not open the page");
+            }
+        }];
+    return 1;
+}

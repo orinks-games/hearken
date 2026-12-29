@@ -214,8 +214,7 @@ fn run_game<G: Game>(game: G::Data, first: impl FnOnce() -> Box<dyn State<G>>) -
     // never opens one on the player's desktop.
     #[cfg(feature = "online")]
     if !sandboxed {
-        ctx.online
-            .set_opener(Box::new(|url: &str| sdl2::url::open_url(url).is_ok()));
+        ctx.online.set_opener(Box::new(crate::platform::open_url));
     }
 
     // An agent session plays in a sandbox and never sends a report.
@@ -229,8 +228,7 @@ fn run_game<G: Game>(game: G::Data, first: impl FnOnce() -> Box<dyn State<G>>) -
         prev.push(".prev");
         ctx.reports.adopt_session(session, vec![log, prev.into()]);
         // The report's web form opens in the browser.
-        ctx.reports
-            .set_opener(Box::new(|url: &str| sdl2::url::open_url(url).is_ok()));
+        ctx.reports.set_opener(Box::new(crate::platform::open_url));
     }
 
     // Off the game loop; an agent session never updates the real game.
