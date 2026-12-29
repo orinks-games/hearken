@@ -11,11 +11,43 @@ use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::{Keycode, Mod};
 
 #[test]
-fn ios_touch_area_requires_voiceover_activation() {
+fn ios_touch_area_follows_the_direct_touch_setting() {
     let bridge = include_str!("../ios/hk_touch.m");
-    assert!(bridge.contains("UIAccessibilityTraitAllowsDirectInteraction"));
-    assert!(bridge.contains("UIAccessibilityDirectTouchOptionRequiresActivation"));
-    assert!(!bridge.contains("UIAccessibilityDirectTouchOptionSilentOnTouch"));
+    assert!(
+        bridge.contains("self.accessibilityTraits = UIAccessibilityTraitAllowsDirectInteraction;")
+    );
+    assert!(bridge.contains(
+        "self.accessibilityDirectTouchOptions = UIAccessibilityDirectTouchOptionSilentOnTouch;"
+    ));
+    assert!(!bridge.contains("UIAccessibilityDirectTouchOptionRequiresActivation"));
+    for slider in [
+        "UIAccessibilityTraitAdjustable",
+        "accessibilityIncrement",
+        "accessibilityDecrement",
+    ] {
+        assert!(!bridge.contains(slider), "{slider} makes the game a slider");
+    }
+    assert!(bridge.contains("@selector(nextRow:)"));
+    assert!(bridge.contains("@selector(previousRow:)"));
+}
+
+#[test]
+fn ios_touch_area_takes_focus_when_the_app_becomes_active() {
+    let bridge = include_str!("../ios/hk_touch.m");
+    let observer = bridge
+        .split("[center addObserver:self")
+        .find(|o| o.contains("name:UIApplicationDidBecomeActiveNotification"))
+        .unwrap();
+    assert!(observer.contains("@selector(focusGame:)"));
+    let body = bridge
+        .split_once("- (void)focusGame:")
+        .unwrap()
+        .1
+        .split_once("\n}")
+        .unwrap()
+        .0;
+    assert!(body.contains("UIAccessibilityScreenChangedNotification, _field"));
+    assert!(body.contains("UIAccessibilityScreenChangedNotification, self"));
 }
 
 #[test]
