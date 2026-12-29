@@ -134,6 +134,19 @@ pub(crate) fn poll() -> Vec<NativeEvent> {
     }
 }
 
+/// Opens `url` in the player's browser, true when the system took it.
+#[cfg(any(feature = "online", feature = "report"))]
+pub(crate) fn open_url(url: &str) -> bool {
+    #[cfg(target_os = "ios")]
+    {
+        native::open_url(url)
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        sdl2::url::open_url(url).is_ok()
+    }
+}
+
 /// Ask for the sound back after an interruption (a call, an alarm). True
 /// when sound may play.
 pub(crate) fn wake_audio() -> bool {

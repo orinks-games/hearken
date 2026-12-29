@@ -27,6 +27,8 @@ extern "C" {
     fn hk_lifecycle_observe_session(foreground_changed: extern "C" fn(i32));
     fn hk_refresh_orientations();
     fn hk_lifecycle_wake_audio() -> i32;
+    #[cfg(any(feature = "online", feature = "report"))]
+    fn hk_open_url(address: *const c_char) -> i32;
     fn SDL_UIKitRunApp(
         argc: c_int,
         argv: *mut *mut c_char,
@@ -137,6 +139,16 @@ pub(super) fn set_orientations(names: &str) {
     // SAFETY: asks the game window's view controller to read its
     // orientations again, on the main thread.
     unsafe { hk_refresh_orientations() };
+}
+
+#[cfg(any(feature = "online", feature = "report"))]
+pub(super) fn open_url(url: &str) -> bool {
+    let Ok(url) = CString::new(url) else {
+        return false;
+    };
+    // SAFETY: a NUL-terminated string that outlives the call, on the main
+    // thread.
+    unsafe { hk_open_url(url.as_ptr()) != 0 }
 }
 
 pub(super) fn wake_audio() -> bool {
