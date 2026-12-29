@@ -1,9 +1,10 @@
-//! `hearken new <name> [--template=blank|menu] [--title=TITLE]`: start a
+//! `hearken new <name> [--template=blank|menu|multiplayer] [--title=TITLE]`: start a
 //! game in a new folder.
 //!
 //! `menu` is `template/` (hello-hearken: a title menu, settings, help and a
 //! practice room) with its names changed to the new game's. `blank` is one
-//! screen that speaks, plays a sound and quits. Both come with a `sounds`
+//! screen that speaks, plays a sound and quits. `multiplayer` enables
+//! the menu's live and lobby features by default. All come with a `sounds`
 //! folder, the test that keeps the program from opening a console window,
 //! and a CI workflow.
 
@@ -13,6 +14,7 @@ use std::path::{Path, PathBuf};
 pub enum Template {
     Blank,
     Menu,
+    Multiplayer,
 }
 
 impl Template {
@@ -20,7 +22,10 @@ impl Template {
         match s {
             "blank" => Ok(Template::Blank),
             "menu" => Ok(Template::Menu),
-            _ => Err(format!("No template called {s}. Choose blank or menu.")),
+            "multiplayer" => Ok(Template::Multiplayer),
+            _ => Err(format!(
+                "No template called {s}. Choose menu, blank or multiplayer."
+            )),
         }
     }
 }
@@ -87,8 +92,10 @@ impl Names {
 }
 
 /// `template/`, compiled in.
-const MENU: [(&str, &str); 9] = [
+const MENU: [(&str, &str); 16] = [
     ("build.rs", include_str!("../../../template/build.rs")),
+    ("MULTIPLAYER.md", include_str!("new/multiplayer.md")),
+    ("tools/play-pair.mjs", include_str!("new/play-pair.mjs")),
     ("help.md", include_str!("../../../template/help.md")),
     (
         "help_touch.md",
@@ -96,6 +103,26 @@ const MENU: [(&str, &str); 9] = [
     ),
     ("src/main.rs", include_str!("../../../template/src/main.rs")),
     ("src/lib.rs", include_str!("../../../template/src/lib.rs")),
+    (
+        "src/online.rs",
+        include_str!("../../../template/src/online.rs"),
+    ),
+    (
+        "src/harbor/mod.rs",
+        include_str!("../../../template/src/harbor/mod.rs"),
+    ),
+    (
+        "src/harbor/events.rs",
+        include_str!("../../../template/src/harbor/events.rs"),
+    ),
+    (
+        "src/harbor/controls.rs",
+        include_str!("../../../template/src/harbor/controls.rs"),
+    ),
+    (
+        "tests/online.rs",
+        include_str!("../../../template/tests/online.rs"),
+    ),
     (
         "src/title.rs",
         include_str!("../../../template/src/title.rs"),
@@ -133,10 +160,55 @@ const COMMON: [(&str, &str); 4] = [
     (".github/workflows/ci.yml", include_str!("new/ci.yml")),
 ];
 
-fn cargo_toml(names: &Names, template: Template) -> String {
+const UPSTREAM: &str = r#"# Cargo.lock pins the engine commit. Update it with `cargo update -p hearken`.
+hearken = { git = "https://github.com/orinks-games/hearken", branch = "main" }"#;
+
+/// A preview can use a local checkout before its features reach main.
+/// Validate the path before creating any files. This never edits the checkout.
+fn engine_dependency(root: Option<&Path>) -> Result<String, String> {
+    let Some(root) = root else {
+        return Ok(UPSTREAM.into());
+    };
+    let dir = std::path::absolute(root)
+        .map_err(|e| format!("Could not resolve HEARKEN_NEW_ENGINE_DIR ({e})."))?
+        .join("crates/hearken");
+    if !dir.join("Cargo.toml").is_file() {
+        return Err(format!(
+            "HEARKEN_NEW_ENGINE_DIR must name a Hearken checkout. Missing {}.",
+            dir.join("Cargo.toml").display()
+        ));
+    }
+    let path =
+        serde_json::to_string(&dir).map_err(|e| format!("Cannot write the engine path ({e})."))?;
+    Ok(format!("# Local engine checkout. Switch to a shared dependency before publishing.\nhearken = {{ path = {path} }}"))
+}
+
+fn cargo_toml(names: &Names, template: Template, engine: &str) -> String {
+    let defaults = if template == Template::Multiplayer {
+        "default = [\"live\", \"lobby\"]\n"
+    } else {
+        ""
+    };
+    let optional = match template {
+        Template::Blank => String::new(),
+        Template::Menu | Template::Multiplayer => {
+            r#"serde_json = { version = "1", optional = true }
+
+[features]
+# The sample screens appear when you configure a server.
+online = ["hearken/online"]
+live = ["online", "hearken/live", "dep:serde_json"]
+lobby = ["online"]
+report = ["hearken/report"]
+"#
+            .to_owned()
+                + defaults
+        }
+    };
     let description = match template {
         Template::Blank => "A Hearken game",
         Template::Menu => "A Hearken game: a title menu, settings, help and a practice room",
+        Template::Multiplayer => "A Hearken game with a shared harbor, radio and a friends lobby",
     };
     format!(
         r#"[package]
@@ -149,9 +221,8 @@ publish = false
 build = "build.rs"
 
 [dependencies]
-# Cargo.lock pins the engine's commit; `cargo update -p hearken` moves it.
-hearken = {{ git = "https://github.com/orinks-games/hearken", branch = "main" }}
-
+{engine}
+{optional}
 [package.metadata.hearken]
 # Shipped beside the program in a release.
 include = ["sounds"]
@@ -162,12 +233,15 @@ include = ["sounds"]
 }
 
 /// Every file of a new game, as (path in the game folder, contents).
-pub fn files(template: Template, names: &Names) -> Vec<(String, String)> {
+fn files(template: Template, names: &Names, engine: &str) -> Vec<(String, String)> {
     let own: &[(&str, &str)] = match template {
         Template::Blank => &BLANK,
-        Template::Menu => &MENU,
+        Template::Menu | Template::Multiplayer => &MENU,
     };
-    let mut out = vec![("Cargo.toml".to_string(), cargo_toml(names, template))];
+    let mut out = vec![(
+        "Cargo.toml".to_string(),
+        cargo_toml(names, template, engine),
+    )];
     if template == Template::Blank {
         out.push(("build.rs".to_string(), MENU[0].1.to_string()));
     }
@@ -180,7 +254,12 @@ pub fn files(template: Template, names: &Names) -> Vec<(String, String)> {
 }
 
 /// Write a new game into `dir`, which must not exist or be empty.
-pub fn create(dir: &Path, template: Template, names: &Names) -> Result<Vec<PathBuf>, String> {
+fn create(
+    dir: &Path,
+    template: Template,
+    names: &Names,
+    engine: &str,
+) -> Result<Vec<PathBuf>, String> {
     if dir.read_dir().is_ok_and(|mut d| d.next().is_some()) {
         return Err(format!(
             "{} already has files in it. Choose a new folder.",
@@ -188,7 +267,7 @@ pub fn create(dir: &Path, template: Template, names: &Names) -> Result<Vec<PathB
         ));
     }
     let mut written = Vec::new();
-    for (rel, text) in files(template, names) {
+    for (rel, text) in files(template, names, engine) {
         let path = dir.join(&rel);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -216,13 +295,18 @@ pub fn run(name: &str, flags: &[&str]) -> Result<(), String> {
     }
     let names = Names::new(name, title)?;
     let dir = PathBuf::from(&names.package);
-    create(&dir, template, &names)?;
+    let root = std::env::var_os("HEARKEN_NEW_ENGINE_DIR").filter(|s| !s.is_empty());
+    let engine = engine_dependency(root.as_deref().map(Path::new))?;
+    create(&dir, template, &names, &engine)?;
     println!(
         "Made {} in {}. Start it with: cd {} && hearken play",
         names.title,
         dir.display(),
         names.package
     );
+    if template == Template::Multiplayer {
+        println!("For two local players, open MULTIPLAYER.md and run node tools/play-pair.mjs in the game folder.");
+    }
     Ok(())
 }
 
@@ -251,8 +335,8 @@ mod tests {
     #[test]
     fn no_template_name_survives_in_a_new_game() {
         let names = Names::new("cave-run", None).unwrap();
-        for template in [Template::Blank, Template::Menu] {
-            let files = files(template, &names);
+        for template in [Template::Blank, Template::Menu, Template::Multiplayer] {
+            let files = files(template, &names, UPSTREAM);
             for (path, text) in &files {
                 for old in ["hello", "Hello", "HELLO"] {
                     assert!(!text.contains(old), "{template:?} {path} still says {old}");
@@ -270,14 +354,63 @@ mod tests {
     }
 
     #[test]
+    fn multiplayer_enables_both_features_and_menu_leaves_them_optional() {
+        let names = Names::new("cave-run", None).unwrap();
+        let files = files(Template::Menu, &names, UPSTREAM);
+        let manifest = &files[0].1;
+        for feature in ["online", "live", "lobby", "report"] {
+            assert!(manifest.contains(&format!("\n{feature} = [")));
+        }
+        assert!(manifest.contains("hearken/live"));
+        assert!(manifest.contains("dep:serde_json"));
+        assert!(!manifest.contains("default ="));
+        let template = Template::parse("multiplayer").unwrap();
+        assert_eq!(template, Template::Multiplayer);
+        let game = super::files(template, &names, UPSTREAM);
+        assert!(game[0].1.contains("default = [\"live\", \"lobby\"]"));
+        assert!(game
+            .iter()
+            .any(|(p, s)| p == "MULTIPLAYER.md" && s.contains("CAVE_RUN_ONLINE_URL")));
+        assert!(game
+            .iter()
+            .any(|(p, s)| p == "tools/play-pair.mjs" && s.contains("cave-run")));
+        for path in [
+            "src/online.rs",
+            "src/harbor/mod.rs",
+            "src/harbor/events.rs",
+            "src/harbor/controls.rs",
+            "tests/online.rs",
+        ] {
+            assert!(files.iter().any(|(p, _)| p == path), "{path}");
+        }
+        let blank = super::files(Template::Blank, &names, UPSTREAM);
+        assert!(!blank[0].1.contains("hearken/live"));
+        assert!(!blank.iter().any(|(p, _)| p.starts_with("src/harbor/")));
+    }
+
+    #[test]
     fn create_refuses_a_folder_with_files() {
         let dir = tempfile::tempdir().unwrap();
         let names = Names::new("cave-run", None).unwrap();
         std::fs::write(dir.path().join("keep.txt"), "mine").unwrap();
-        assert!(create(dir.path(), Template::Blank, &names).is_err());
+        assert!(create(dir.path(), Template::Blank, &names, UPSTREAM).is_err());
         let fresh = dir.path().join("game");
-        let written = create(&fresh, Template::Blank, &names).unwrap();
+        let written = create(&fresh, Template::Blank, &names, UPSTREAM).unwrap();
         assert!(written.iter().all(|p| p.is_file()));
         assert!(fresh.join("sounds/README.md").is_file());
+    }
+
+    #[test]
+    fn local_preview_requires_a_checkout_and_quotes_its_path() {
+        assert_eq!(engine_dependency(None).unwrap(), UPSTREAM);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("local engine");
+        assert!(engine_dependency(Some(&root)).is_err());
+        let facade = root.join("crates/hearken");
+        std::fs::create_dir_all(&facade).unwrap();
+        std::fs::write(facade.join("Cargo.toml"), "").unwrap();
+        let engine = engine_dependency(Some(&root)).unwrap();
+        assert!(engine.contains(&serde_json::to_string(&facade).unwrap()));
+        assert!(!engine.contains("branch ="));
     }
 }

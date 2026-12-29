@@ -216,23 +216,9 @@ enum Msg {
     Hangup,
 }
 
+/// The tools, in a file of their own because `hearken mcp` lists them too.
 fn tools() -> Value {
-    let key = json!({ "type": "string", "description": KEY_NAMES });
-    json!([
-        { "name": "listen", "description": "Everything said (and every sound started) since the last call, without touching the game.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "screen", "description": "Inspector, not ears: the top screen's name, its phase when it has one, the screen stack and its text lines. Record anything you needed here that was never spoken.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "press", "description": "Press and release a key (times: repeat count, default 1), then return what was heard. settle: seconds to keep listening after the key comes up (default 0.6; 0 replies at once, for timing-critical play).", "inputSchema": { "type": "object", "properties": { "key": key, "times": { "type": "integer", "minimum": 1, "maximum": MAX_REPEAT }, "settle": { "type": "number", "minimum": 0, "maximum": MAX_WAIT_SECONDS } }, "required": ["key"] } },
-        { "name": "pad", "description": "A controller input, on a test pad connected on first use: press (default; times repeats), hold or release. button: a, b, x, y, back, start, left_bumper, right_bumper, left_stick, right_stick (the clicks), dpad_up/down/left/right, lstick_up/down/left/right and rstick_up/down/left/right (stick pushes), left_trigger, right_trigger, paddle_1-4, misc, touchpad. bumper: true holds the right bumper with it, for the second layer. Returns what was heard, like press.", "inputSchema": { "type": "object", "properties": { "button": { "type": "string" }, "bumper": { "type": "boolean" }, "how": { "type": "string", "enum": ["press", "hold", "release"] }, "times": { "type": "integer", "minimum": 1, "maximum": MAX_REPEAT }, "settle": { "type": "number", "minimum": 0, "maximum": MAX_WAIT_SECONDS } }, "required": ["button"] } },
-        { "name": "hold", "description": "Hold a key down until release.", "inputSchema": { "type": "object", "properties": { "key": key }, "required": ["key"] } },
-        { "name": "release", "description": "Let a held key go.", "inputSchema": { "type": "object", "properties": { "key": key }, "required": ["key"] } },
-        { "name": "gesture", "description": "A touch gesture, as on a phone, then what was heard: tap, double_tap, triple_tap, flick_up/down/left/right, hold_up/down/left/right (a swipe and hold) or hold, with 2_ or 3_ in front for more fingers (2_tap stops speech, 2_flick_down goes back, 2_flick_up is help). A hold lasts until the same gesture is sent with lift: true.", "inputSchema": { "type": "object", "properties": { "gesture": { "type": "string" }, "lift": { "type": "boolean" } }, "required": ["gesture"] } },
-        { "name": "wait", "description": "Let the game run for some seconds, then return what was heard.", "inputSchema": { "type": "object", "properties": { "seconds": { "type": "number", "minimum": 0, "maximum": MAX_WAIT_SECONDS } }, "required": ["seconds"] } },
-        { "name": "wait_for", "description": "Run until a spoken line contains text (case-insensitive), or seconds pass.", "inputSchema": { "type": "object", "properties": { "text": { "type": "string" }, "seconds": { "type": "number", "minimum": 0, "maximum": MAX_WAIT_SECONDS } }, "required": ["text"] } },
-        { "name": "lockstep", "description": "Hold game time still between tool calls (on: true), so the game waits while you think and a cue can be answered in time however long the round trip. Time then passes only inside a call: the frames a press, hold or release takes and its settle, and wait and wait_for. Use press with settle 0 to answer a cue and freeze again at once. Sound already playing plays on. Off (false), the default, runs on the wall clock, which a person playing alongside needs.", "inputSchema": { "type": "object", "properties": { "on": { "type": "boolean" } }, "required": ["on"] } },
-        { "name": "record_start", "description": "Record the playtest: a WAV of what the player hears, and beside it a log, timed from the same start, of every spoken line, every sound (with where it played) and every key, the agent's and a person's. path: where (its extension is replaced); default a dated name in a recordings folder beside the game.", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } } } },
-        { "name": "record_stop", "description": "Stop recording and finish both files; replies with their paths.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "quit_game", "description": "Close the game and end this server.", "inputSchema": { "type": "object", "properties": {} } }
-    ])
+    serde_json::from_str(include_str!("agent_server/tools.json")).expect("tools.json is JSON")
 }
 
 fn parse_chord(args: &Value) -> Result<Chord, String> {
@@ -808,6 +794,27 @@ mod tests {
         );
         assert!(parse_call(&json!({ "name": "press", "arguments": { "key": "nope" } })).is_err());
         assert!(parse_call(&json!({ "name": "fly" })).is_err());
+    }
+
+    #[test]
+    fn the_listed_tools_match_the_code() {
+        let tools = tools();
+        let press = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "press")
+            .unwrap();
+        let props = &press["inputSchema"]["properties"];
+        assert_eq!(props["key"]["description"], KEY_NAMES);
+        assert_eq!(props["times"]["maximum"], MAX_REPEAT);
+        assert_eq!(props["settle"]["maximum"].as_f64(), Some(MAX_WAIT_SECONDS));
+        for tool in tools.as_array().unwrap() {
+            let call = json!({ "name": tool["name"], "arguments": {} });
+            if let Err(e) = parse_call(&call) {
+                assert!(!e.starts_with("unknown tool"), "{e}");
+            }
+        }
     }
 
     #[test]

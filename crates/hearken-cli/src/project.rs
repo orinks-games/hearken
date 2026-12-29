@@ -144,25 +144,41 @@ pub struct Rules {
     pub lib: String,
 }
 
+/// What Cargo says about the workspace at `dir`.
+fn metadata(dir: &Path) -> Result<Value, String> {
+    let out = Command::new("cargo")
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .current_dir(dir)
+        .output()
+        .map_err(|e| format!("Could not run cargo: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{} is not a Cargo workspace: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("Could not read cargo metadata: {e}"))
+}
+
+/// The names of every package in the workspace at `dir`, sorted.
+pub fn package_names(dir: &Path) -> Result<Vec<String>, String> {
+    let meta = metadata(dir)?;
+    let mut names: Vec<String> = meta["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["name"].as_str().map(String::from))
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
 impl Project {
     /// The game in the workspace at `dir`: the package named `package`, or
     /// else the one with a `[package.metadata.hearken]` table.
     pub fn load(dir: &Path, package: Option<&str>) -> Result<Project, String> {
-        let out = Command::new("cargo")
-            .args(["metadata", "--format-version", "1", "--no-deps"])
-            .current_dir(dir)
-            .output()
-            .map_err(|e| format!("Could not run cargo: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "{} is not a Cargo workspace: {}",
-                dir.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        let meta: Value = serde_json::from_slice(&out.stdout)
-            .map_err(|e| format!("Could not read cargo metadata: {e}"))?;
-        Project::from_metadata(&meta, package)
+        Project::from_metadata(&metadata(dir)?, package)
     }
 
     fn from_metadata(meta: &Value, package: Option<&str>) -> Result<Project, String> {
@@ -419,10 +435,37 @@ impl Project {
 
     /// Builds the game with `env` set for Cargo.
     pub fn build_with(&self, dev: bool, env: &[(&str, &str)]) -> Result<(), String> {
+        self.cargo(&self.build_args(dev), env)
+    }
+
+    /// Builds the debug program with the agent server in, whatever features
+    /// the game names, and says where it is.
+    pub fn build_playtest(&self) -> Result<PathBuf, String> {
+        let feature = format!("hearken/{AGENT_SERVER}");
+        let args = [
+            "build",
+            "-p",
+            &self.package,
+            "--bin",
+            &self.bin,
+            "--features",
+            &feature,
+        ]
+        .map(String::from);
+        self.cargo(&args, &[])?;
+        Ok(self.target_dir.join("debug").join(format!(
+            "{}{}",
+            self.bin,
+            std::env::consts::EXE_SUFFIX
+        )))
+    }
+
+    fn cargo(&self, args: &[String], env: &[(&str, &str)]) -> Result<(), String> {
         println!("Building {}...", self.package);
-        let built = Command::new("cargo")
-            .args(self.build_args(dev))
-            .envs(crate::doctor::build_env())
+        let mut cargo = Command::new("cargo");
+        crate::doctor::prepare_build_cli(&mut cargo);
+        let built = cargo
+            .args(args)
             .envs(env.iter().copied())
             .current_dir(&self.dir)
             .status()

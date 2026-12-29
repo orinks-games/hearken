@@ -43,6 +43,7 @@ impl Phase for Account {
 }
 
 pub struct OnlineAccountScreen {
+    activity: Option<String>,
     phases: Phases<Account>,
     /// The choices on offer, and the one heard.
     choices: Vec<Choice>,
@@ -82,12 +83,28 @@ impl Choice {
 impl OnlineAccountScreen {
     pub fn new() -> Self {
         OnlineAccountScreen {
+            activity: None,
             // Nothing is asked before `enter` says where the player stands.
             phases: Phases::new(Account::Choosing),
             choices: Vec::new(),
             at: 0,
             heard: Connect::Idle,
         }
+    }
+
+    /// An activity which requires a full account. Start with the reason
+    /// and let the player decide whether to request a connection code.
+    pub fn for_activity(name: impl Into<String>) -> Self {
+        Self {
+            activity: Some(name.into()),
+            ..Self::new()
+        }
+    }
+
+    fn introduction(&self, site: &str) -> Option<String> {
+        self.activity.as_ref().map(|name| format!(
+            "{name} needs a connected account. Enter connects to {site}. After signing in, choose {name} again. Escape goes back."
+        ))
     }
 
     /// Sends `ctx.online`'s request off and waits on it, speaking `line`.
@@ -181,6 +198,13 @@ impl<G: Game> State<G> for OnlineAccountScreen {
 
     fn enter(&mut self, ctx: &mut Ctx<G>) {
         let site = ctx.online.site().to_string();
+        if !ctx.online.is_connected() || ctx.online.is_guest() {
+            if let Some(line) = self.introduction(&site) {
+                self.offer(&[Choice::Account, Choice::Back]);
+                ctx.say(line);
+                return;
+            }
+        }
         if ctx.online.is_guest() {
             self.offer(&[
                 Choice::NewName,
@@ -340,12 +364,16 @@ impl<G: Game> State<G> for OnlineAccountScreen {
             _ if self.phases.is(Account::Choosing)
                 || !self.choices.is_empty() && self.phases.is(Account::Asking) =>
             {
-                ctx.online
-                    .player_name()
-                    .filter(|_| ctx.online.is_guest())
-                    .map(|name| format!("Playing as guest {name}."))
-                    .into_iter()
-                    .collect()
+                match self.introduction(site) {
+                    Some(line) => vec![line],
+                    None => ctx
+                        .online
+                        .player_name()
+                        .filter(|_| ctx.online.is_guest())
+                        .map(|name| format!("Playing as guest {name}."))
+                        .into_iter()
+                        .collect(),
+                }
             }
             Connect::Waiting { code, url, .. } => {
                 let place = if url.is_empty() { site } else { url.as_str() };
@@ -373,6 +401,9 @@ impl<G: Game> State<G> for OnlineAccountScreen {
                  Up and Down choose, Enter picks, Escape goes back and stays connected."
             )
         } else if self.phases.is(Account::Choosing) {
+            if let Some(line) = self.introduction(site) {
+                return line;
+            }
             format!(
                 "A guest plays with no account, under a name {site} picks. \
                  Connect an account to keep your scores on any computer. \

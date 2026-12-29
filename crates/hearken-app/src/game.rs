@@ -1,9 +1,11 @@
 //! What the engine needs to know about one game.
 
+use hearken_audio::acoustics::Scene;
 use hearken_audio::{Backend, ClipSource, Vec3};
 use hearken_speech::Verbosity;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use std::sync::Arc;
 
 use crate::bindings::Action;
 use crate::ctx::Ctx;
@@ -93,6 +95,16 @@ pub trait Game: Sized + 'static {
         false
     }
 
+    /// The game's acoustic scene (walls, materials, weather), for the
+    /// acoustic path: when this gives a scene, positioned sounds are
+    /// rendered through it each frame (`Audio::update_acoustic`) and
+    /// [`Game::occluded`] is not asked. `None`, the default, keeps the plain
+    /// spatial model and `occluded`. Return the same `Arc` while the scene
+    /// is unchanged; see `docs/acoustics.md`.
+    fn acoustic_scene(_data: &Self::Data) -> Option<Arc<Scene>> {
+        None
+    }
+
     /// The game's server for verified runs (`ctx.online`), or `None` for
     /// no online play. A developer build (any build `hearken release` did
     /// not make) takes `<PREFIX>_ONLINE_URL` in its place, to try a local
@@ -100,6 +112,13 @@ pub trait Game: Sized + 'static {
     #[cfg(feature = "online")]
     fn online() -> Option<crate::online::OnlineConfig> {
         None
+    }
+
+    /// Show a separate receive level in Settings for games which expose
+    /// live voice. Building a dependency with live enabled is not consent.
+    #[cfg(feature = "live")]
+    fn live_voice_chat() -> bool {
+        false
     }
 
     /// Chat between the players in a room: the engine's keys (T says a

@@ -56,6 +56,8 @@ A game depends on one crate, `hearken`, which brings in the rest:
 | `hearken-pack` | Encrypted sound packs, with an optional pack per folder for smaller updates. Written by `hearken release`, read by `hearken-audio`. |
 | `hearken-seal` | A game's records and saves, sealed in a release so a player cannot edit, swap or restore them (`ctx.vault`, `hearken::seal`). |
 | `hearken-replay` | Verified online runs: a run recorded as its seed and inputs, and the game's rules built for WebAssembly so a server can replay it and trust only the result it computes (`hearken::replay`, `ctx.online` with the `online` feature). The server side is `server/`; see `docs/online.md`. |
+| `hearken-rooms` | Rooms, chat, lobby, shared zones and an optional WebSocket client for [live worlds](docs/live.md). |
+| `hearken-comms` | Push to talk, voice activation and Opus playback. The [Harbor relay example](docs/live.md#try-harbor-relay) uses it with a live world. |
 | `hearken-bake` | Build scripts only: puts a release's keys into the program as scattered shares. |
 | `hearken-update` | A released game updating itself from GitHub releases, any HTTPS host, or a source of its own, with every update signed (`ctx.updates`, with the `update` feature). See `docs/updates.md`. |
 | `hearken-report` | Problem reports from the player, emailed to the developer through a relay the game names, with the session log attached, and an offer to report a crash at the next start (`ctx.reports`, with the `report` feature). See `docs/reports.md`. |
@@ -178,7 +180,10 @@ on its first build.
 **Linux**: GCC 13 or newer (on Ubuntu 22.04, `gcc-13` and `g++-13` beside
 the system GCC work; `hearken play` picks them up), and the development
 files for ALSA, Speech Dispatcher and SDL2's window and sound backends.
-Prism will not build without a Linux speech backend. On Debian and Ubuntu:
+Prism will not build without a Linux speech backend. With GCC 14 or newer,
+`hearken` builds set `CFLAGS=-Wno-error=incompatible-pointer-types` for
+SDL2's PipeWire code unless `CC` or `CFLAGS` is set already; set it yourself
+to run `cargo` directly. On Debian and Ubuntu:
 
 ```sh
 sudo apt install git cmake pkg-config build-essential libasound2-dev \
@@ -262,12 +267,17 @@ cd cave-run
 hearken play
 ```
 
-`--template=menu` (the default) is `template/` with your game's names: a
-title menu, settings, help and a practice room. `--template=blank` is one
-screen that speaks and plays a sound. `--title="Cave Run"` sets the title
-(by default it comes from the name). Both have a `sounds` folder, a test
-that keeps the program from opening a console window, and a CI workflow.
-Hearken Studio's New game runs the same command.
+`--template=menu` (the default) gives you a title menu, settings, help
+and a practice room. `--template=blank` gives you one screen that speaks
+and plays a sound. `--template=multiplayer` turns on the menu game's
+shared world, radio, chat, friends and invitations. Run
+`hearken new river-crew --template=multiplayer` and open
+`river-crew/MULTIPLAYER.md` for the [two-player test](docs/live.md#start-a-new-project).
+
+`--title="Cave Run"` sets the title. By default it comes from the name.
+All templates have a `sounds` folder, a test that keeps the program from
+opening a console window and a CI workflow. Hearken Studio's New game
+runs the same command.
 
 Or set a game up by hand:
 
@@ -572,6 +582,48 @@ Simulator. See [`docs/ios.md`](docs/ios.md). Games play there with
 gestures, declared per action beside the keys; see
 [`docs/touch.md`](docs/touch.md).
 
+### Make games from an AI app
+
+`hearken mcp` is an MCP server. Through it an AI app can make a game from
+a template, read and change its files, run its tests, open it for you to
+play, play it itself, pack a release, move it to the latest Hearken and
+check your computer. It also has these docs.
+
+In Claude Desktop on Windows, open `hearken.mcpb`, choose Install and pick
+the folder for your games. The file holds its own copy of the command;
+`node extension/build.mjs` makes it. Building a game still needs Rust and
+the rest, which `hearken doctor` checks.
+
+For the other AI apps on your computer, run
+
+```
+hearken mcp --add
+```
+
+It adds Hearken to Claude Code, the ChatGPT desktop app and Codex, Gemini
+CLI, GitHub Copilot CLI, Visual Studio Code and Cursor, whichever it finds.
+Another app that starts MCP servers needs the command `hearken` and the
+argument `mcp`.
+
+Games go in `Hearken Games` in your home folder. To use another folder,
+put its path after `mcp`. The file tools reach only the games inside it.
+Building or testing a game runs its code on your computer, so an app you
+connect can run programs as you.
+
+When the app plays a game, the real window opens and you hear it. Its
+saves are kept apart from yours. A game needs no setup for this, and a
+release never contains it. Warnings, errors and panics the game logs, such
+as a missing sound, come with the playtest replies.
+
+For a big game, these make an app's work quicker:
+
+- `test_game` takes a `package`, and then builds and tests that one alone.
+- `playtest_steps` plays several keys and waits in one call. It can repeat
+  them, and stop when a line is heard.
+- `playtest_start` takes `env`, environment variables for the game, and
+  `hide_sounds`, sounds to leave out of the replies.
+- `wait`, on the tools that build, is how long a call waits for the build.
+
 ### Sealed saves
 
 A game that keeps high scores, unlocks or progress can stop players
@@ -609,7 +661,8 @@ the player's own. A sealed release ignores `MY_GAME_DATA_DIR`.
 
 The key is the game's own, the same for every release, so updates keep
 players' saves. The first `hearken release` makes it in your config
-folder (`hearken/seal-keys/<package>.key`) and says where. **Back it up:**
+folder (`hearken/seal-keys/<package>.key`; on Windows, `.hearken` in your
+home folder) and says where. **Back it up:**
 if it is lost, players' saves stop loading in the next release. It also
 prints a `seal-id = "k1:..."` line to commit; from then on a release with
 no key, or another key, is refused. On CI, store the key

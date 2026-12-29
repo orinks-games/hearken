@@ -188,6 +188,8 @@ fn keep(shared: &Shared, out: &Output, announce: bool) {
 /// the notification callback and `ActivateAudioInterfaceAsync`; `run` polls
 /// `default_device_key()` to follow default-device changes.
 fn default_output_device() -> Option<cpal::Device> {
+    #[cfg(target_os = "macos")]
+    crate::detach_coreaudio_run_loop();
     let host = cpal::default_host();
     let default = host.default_output_device()?;
     #[cfg(target_os = "windows")]
@@ -245,6 +247,8 @@ fn device_key(device: &cpal::Device) -> Option<String> {
 }
 
 fn default_device_key() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    crate::detach_coreaudio_run_loop();
     let device = cpal::default_host().default_output_device()?;
     device_key(&device)
 }

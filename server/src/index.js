@@ -11,6 +11,8 @@ export {
 } from "./rules.js";
 export { createService, refuse, Refusal, KIND_PATTERN } from "./service.js";
 export { createWorld } from "./zones.js";
+export { createLiveWorld } from "./live.js";
+export { memoryLiveStore, sqliteLiveStore } from "./live-state.js";
 export { memoryPositions, sqlitePositions } from "./positions.js";
 export {
   memoryRooms,

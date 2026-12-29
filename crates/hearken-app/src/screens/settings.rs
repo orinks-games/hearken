@@ -10,6 +10,9 @@ use crate::menu::{Label, Menu, MenuCore, MenuItem};
 use crate::screens::{BindingDevice, BindingsScreen};
 use crate::sound::UiSound;
 
+#[cfg(feature = "live")]
+mod live;
+
 /// A speech-rate step: five percent of the voice's range.
 const RATE_STEP: f64 = 0.05;
 /// The built-in voice's speech-rate step: one percent.
@@ -224,7 +227,9 @@ fn builtin_category(id: &str) -> Option<&'static str> {
         "display" | "display_text" | "display_motion" | "display_contrast" => DISPLAY,
         "keyboard" | "controller_buttons" | "controller_keys" | "touch_gestures" | "controller"
         | "rumble" | "haptics" => CONTROLS,
-        "discord" | "online" | "chat" | "online_notices" | "show_me" | "mutes" => ONLINE,
+        "discord" | "online" | "chat" | "live_volume" | "online_notices" | "show_me" | "mutes" => {
+            ONLINE
+        }
         "updates" | "update_channel" | "update_at_start" => UPDATES,
         _ => return None,
     })
@@ -787,6 +792,11 @@ impl<G: Game> Menu for SettingsScreen<G> {
                 )
                 .adjustable(|_s: &mut Self, ctx: &mut Ctx<G>, delta| step_chat(ctx, delta)),
             ));
+        }
+
+        #[cfg(feature = "live")]
+        if ctx.online.is_offered() && G::live_voice_chat() {
+            rows.push(Self::voice_volume_row());
         }
 
         #[cfg(feature = "online")]

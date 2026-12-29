@@ -56,6 +56,7 @@ struct Ready<G: Game> {
 }
 
 pub struct TextEntryScreen<G: Game> {
+    private: bool,
     heading: String,
     label: String,
     /// The typed text, as characters, so the cursor counts characters.
@@ -76,6 +77,7 @@ impl<G: Game> TextEntryScreen<G> {
         on_confirm: impl FnMut(&mut Ctx<G>, &str) + 'static,
     ) -> Self {
         TextEntryScreen {
+            private: false,
             heading: heading.to_string(),
             label: label.to_string(),
             chars: Vec::new(),
@@ -159,6 +161,21 @@ impl<G: Game> TextEntryScreen<G> {
         self
     }
 
+    /// Keep typed contents and character echoes out of the session log.
+    /// The text is still spoken and shown. This is not a password field.
+    pub fn without_transcript(mut self) -> Self {
+        self.private = true;
+        self
+    }
+
+    fn echo(&self, ctx: &mut Ctx<G>, text: String) {
+        if self.private {
+            ctx.say_private(&text, true);
+        } else {
+            ctx.say(text);
+        }
+    }
+
     /// Start with `text` in the field, the cursor at its end.
     pub fn with_text(mut self, text: &str) -> Self {
         self.chars = text.chars().collect();
@@ -230,7 +247,7 @@ impl<G: Game> TextEntryScreen<G> {
         self.chars.insert(self.cursor, ch);
         self.cursor += 1;
         ctx.play_ui(UiSound::Tick);
-        ctx.say(spoken_char(ch));
+        self.echo(ctx, spoken_char(ch));
     }
 
     fn backspace(&mut self, ctx: &mut Ctx<G>) {
@@ -241,7 +258,7 @@ impl<G: Game> TextEntryScreen<G> {
         let removed = self.chars.remove(self.cursor - 1);
         self.cursor -= 1;
         let rest = self.whole();
-        ctx.say(format!("Deleted {}. {rest}", spoken_char(removed)));
+        self.echo(ctx, format!("Deleted {}. {rest}", spoken_char(removed)));
     }
 
     /// Step the cursor one character left or right and speak the character
@@ -255,7 +272,7 @@ impl<G: Game> TextEntryScreen<G> {
         let next = next as usize;
         let ch = self.chars[self.cursor.min(next)];
         self.cursor = next;
-        ctx.say(spoken_char(ch));
+        self.echo(ctx, spoken_char(ch));
     }
 
     fn jump_cursor(&mut self, ctx: &mut Ctx<G>, target: usize, label: &str) {
@@ -270,7 +287,7 @@ impl<G: Game> TextEntryScreen<G> {
         } else {
             self.chars[self.chars.len() - 1]
         };
-        ctx.say(format!("{label}. {}", spoken_char(edge)));
+        self.echo(ctx, format!("{label}. {}", spoken_char(edge)));
     }
 }
 
@@ -364,7 +381,7 @@ impl<G: Game> State<G> for TextEntryScreen<G> {
             .map(|p| end_sentence(p))
             .collect::<Vec<_>>()
             .join(" ");
-        ctx.say(line);
+        self.echo(ctx, line);
     }
 
     fn handle_input(&mut self, ctx: &mut Ctx<G>, event: &InputEvent) {
@@ -402,7 +419,7 @@ impl<G: Game> State<G> for TextEntryScreen<G> {
                     return;
                 }
                 let whole = self.whole();
-                ctx.say(whole);
+                self.echo(ctx, whole);
             }
             _ => {
                 if let Some((_, _, Some(ch))) = event.key_down() {

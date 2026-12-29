@@ -6,9 +6,9 @@ published as a WebAssembly module, and hands the outcome it computed to the
 game's handler for that kind of run. The handler decides what the outcome
 is for: a leaderboard, a shared total, a ghost, anything.
 
-It has no dependencies and uses only web-standard APIs (WebAssembly,
-`Request`, `Response`, Web Crypto), so the same code runs on Vercel,
-Netlify, Cloudflare Workers, Deno, Bun and Node.
+The core uses web-standard APIs (WebAssembly, `Request`, `Response` and
+Web Crypto). The optional Node WebSocket adapter uses `ws`. Run `npm ci`
+in this directory with Node 24 for the full test and development setup.
 
 ```js
 import { createService, publishedRules } from "@hearken/online";
@@ -21,6 +21,9 @@ export default { fetch: (request) => service.fetch(request) };
 - `src/service.js`: the HTTP protocol, as one `fetch` function.
 - `src/zones.js` and `src/positions.js` run [shared maps](../docs/zones.md)
   with nearby players, movement and saved positions.
+- `src/live.js` and `src/live-state.js` run [live worlds](../docs/live.md).
+  Use `src/live-node.js` on Node or see `examples/cloudflare/live-worker.js`
+  for a SQLite-backed Durable Object.
 - `src/rooms.js`: play between players: rooms with seats, server-ordered
   turns replayed through `hearken_play`, chat with channels, direct rooms,
   history, mutes, blocks and reports, and the in-memory store.
@@ -41,7 +44,7 @@ module, writing handlers and hosting.
 ```sh
 cargo test -p hearken-replay
 cargo build -p hearken-replay --example coin-dash --example pebbles --target wasm32-unknown-unknown --release
-cd server && npm test
+cd server && npm ci && npm test
 ```
 
 The tests verify the runs the Rust tests recorded against the real Coin

@@ -45,14 +45,9 @@ impl Inputs {
     }
 }
 
-/// The game's key file: `<config dir>/hearken/update-keys/<package>.key`.
+/// The game's key file, `update-keys/<package>.key`.
 pub fn key_file(package: &str) -> Option<PathBuf> {
-    Some(
-        dirs::config_dir()?
-            .join("hearken")
-            .join("update-keys")
-            .join(format!("{package}.key")),
-    )
+    crate::seal_key::kept_file("update-keys", package)
 }
 
 /// The key a release of `project` signs its manifest with: `None` when the

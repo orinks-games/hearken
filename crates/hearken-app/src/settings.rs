@@ -204,6 +204,10 @@ pub struct OnlineSettings {
     #[cfg(feature = "online")]
     #[serde(default, skip_serializing_if = "crate::chat::ChatLevel::is_default")]
     pub chat: crate::chat::ChatLevel,
+    /// Receive level only. Never persist permission to use a microphone.
+    #[cfg(feature = "live")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_volume: Option<u8>,
     /// Which lobby notices reach the player in a game.
     #[cfg(feature = "online")]
     #[serde(default, skip_serializing_if = "crate::lobby::NoticeLevel::is_default")]
@@ -223,7 +227,16 @@ pub struct OnlineSettings {
 }
 
 impl OnlineSettings {
+    #[cfg(feature = "live")]
+    pub fn voice_volume(&self) -> u8 {
+        self.live_volume.unwrap_or(80).min(100)
+    }
+
     pub fn is_empty(&self) -> bool {
+        #[cfg(feature = "live")]
+        if self.live_volume.is_some() {
+            return false;
+        }
         #[cfg(feature = "online")]
         if !self.chat.is_default()
             || !self.notices.is_default()

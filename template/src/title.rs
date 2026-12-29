@@ -53,6 +53,29 @@ impl Menu for Title {
                 .help("Pebbles against another player, by invite code or with anyone waiting."),
             );
         }
+        #[cfg(feature = "live")]
+        if _ctx.online.is_offered() {
+            items.push(
+                MenuItem::new("Harbor relay", |_s: &mut Self, ctx: &mut Ctx<HelloGame>| {
+                    crate::harbor::join(ctx);
+                })
+                .help(
+                    "Share a delivery route with other players. Sign in with a connected account.",
+                ),
+            );
+        }
+        #[cfg(feature = "lobby")]
+        if _ctx.online.offers_rooms() {
+            items.push(
+                MenuItem::new(
+                    "Lobby and friends",
+                    |_s: &mut Self, ctx: &mut Ctx<HelloGame>| {
+                        ctx.push(hearken::screens::PlayOnlineScreen::<HelloGame>::new());
+                    },
+                )
+                .help("Find players, manage friends, invite someone to Pebbles or review notices."),
+            );
+        }
         items.extend([
             MenuItem::new("Settings", |_s: &mut Self, ctx: &mut Ctx<HelloGame>| {
                 ctx.push(SettingsScreen::<HelloGame>::new())

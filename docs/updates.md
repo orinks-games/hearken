@@ -197,7 +197,8 @@ The update key is the game's own and stays the same for good: every copy a
 player has trusts only manifests signed with it.
 
 - The secret is in the developer's config folder,
-  `hearken/update-keys/<package>.key`, made by the first `hearken release`.
+  `hearken/update-keys/<package>.key` (on Windows, `.hearken` in the home
+  folder), made by the first `hearken release`.
   **Back it up.** If it is lost, players' copies accept no later update,
   and they must download one by hand.
 - On CI, store its 64 hex digits (`hearken update-key --print` shows them)

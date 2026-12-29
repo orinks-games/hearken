@@ -103,7 +103,8 @@ pub struct Ctx<G: Game> {
     /// progress.
     pub(crate) touch: crate::touch::TouchState,
     pub running: bool,
-    /// Every line spoken this run, newest last. Event lines start `[event] `.
+    /// Recorded lines this run, newest last. Excludes `say_private`.
+    /// Event lines start `[event] `.
     pub transcript: Vec<String>,
     /// Lines spoken this run, counting those `transcript` has let go.
     pub said: u64,
@@ -309,12 +310,17 @@ impl<G: Game> Ctx<G> {
     }
 
     /// Per-frame audio upkeep: re-mixes positioned sounds against the
-    /// listener and the game's occlusion hook, and speaks a one-time notice
+    /// listener and the game's acoustic scene or occlusion hook, and speaks a one-time notice
     /// (such as "no sound device") once the pool has one.
     pub(crate) fn update_audio(&mut self) {
-        let listener = self.audio.listener().pos;
-        let game = &self.game;
-        self.audio.update(&|pos| G::occluded(game, listener, pos));
+        match G::acoustic_scene(&self.game) {
+            Some(scene) => self.audio.update_acoustic(&scene),
+            None => {
+                let listener = self.audio.listener().pos;
+                let game = &self.game;
+                self.audio.update(&|pos| G::occluded(game, listener, pos));
+            }
+        }
         if let Some(notice) = self.audio.take_notice() {
             self.say_queued(notice);
         }
@@ -434,6 +440,18 @@ impl<G: Game> Ctx<G> {
     /// Speak on the main channel after what it is saying.
     pub fn say_queued(&mut self, text: impl Into<String>) {
         self.speak(text.into(), false);
+    }
+
+    /// Speak player-entered text verbatim, including the usual braille
+    /// projection, without copying it into the transcript or session log.
+    /// This does not suppress a screen reader's own speech history.
+    pub fn say_private(&mut self, text: &str, interrupt: bool) {
+        if self.hush || text.trim().is_empty() {
+            return;
+        }
+        let interrupt = interrupt && !self.hold_interrupt;
+        self.speech.say(text, interrupt);
+        self.delivery.project_main(text, interrupt);
     }
 
     /// Read a settings change back through the voice it changed, so a new

@@ -1,5 +1,7 @@
 //! The pool of positioned sounds: generation-checked handles over a [`Backend`].
 
+use crate::acoustic::state::{bypass, AcousticKey, AcousticMix, AcousticState};
+use crate::acoustic::AcousticVoice;
 use crate::backend::{Backend, BackendError, Channel, Source};
 use crate::clips::{ClipSource, LooseClips};
 use crate::feed::Feed;
@@ -8,6 +10,7 @@ use crate::spatial::{place, SpatialConfig};
 use crate::take::{Recorder, Take, TakeState};
 use crate::types::{Bus, Listener, LoopRegion, Mix, Ramps, Start, Vec3};
 use crate::voicing::Insert;
+use hearken_acoustics::Propagation;
 use hearken_synth::{builtin_wav, Params, Recipe, Voice};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::mpsc::Receiver;
@@ -112,6 +115,15 @@ pub(crate) struct Live {
     pub(crate) paused_by_all: bool,
     pub(crate) occluded: bool,
     pub(crate) sent: Mix,
+    /// The acoustic path's voice, for a positioned sound started while it
+    /// was on.
+    pub(crate) acoustic: Option<AcousticVoice>,
+    /// The mix the acoustic path gives in place of the spatial model's.
+    pub(crate) acoustic_mix: Option<AcousticMix>,
+    pub(crate) acoustic_key: Option<AcousticKey>,
+    /// The last propagation worked out, and the facing it was rendered
+    /// for, so a turn re-renders it without a new query.
+    pub(crate) acoustic_prop: Option<(Propagation, f64)>,
 }
 
 impl Live {
@@ -135,6 +147,10 @@ impl Live {
             paused_by_all: false,
             occluded: false,
             sent: Mix::UNITY,
+            acoustic: None,
+            acoustic_mix: None,
+            acoustic_key: None,
+            acoustic_prop: None,
         }
     }
 }
@@ -177,7 +193,7 @@ impl Default for Mixing {
     }
 }
 
-fn bus_gain_of(mixing: &Mixing, bus: Bus) -> f32 {
+pub(crate) fn bus_gain_of(mixing: &Mixing, bus: Bus) -> f32 {
     let master = *mixing.bus_volumes.get(&Bus::MASTER).unwrap_or(&1.0);
     let mut gain = if bus == Bus::MASTER {
         master
@@ -204,13 +220,27 @@ pub(crate) fn clamped_or(current: f32, value: f32, min: f32, max: f32) -> f32 {
     }
 }
 
-fn compute_mix(listener: &Listener, spatial: &SpatialConfig, bus_gain: f32, live: &Live) -> Mix {
+pub(crate) fn compute_mix(
+    listener: &Listener,
+    spatial: &SpatialConfig,
+    bus_gain: f32,
+    live: &Live,
+) -> Mix {
     let mut gain = live.volume * bus_gain;
     let (mut pan, mut lowpass_hz, mut relative) = (live.pan, None, None);
     if let Some(pos) = live.pos {
         let p = place(listener, pos, live.occluded, spatial);
-        gain *= p.gain;
-        (pan, lowpass_hz, relative) = (p.pan, p.lowpass_hz, Some(p.relative));
+        relative = Some(p.relative);
+        match live.acoustic_mix {
+            Some(a) => {
+                gain *= a.gain;
+                (pan, lowpass_hz) = (a.pan, a.lowpass_hz);
+            }
+            None => {
+                gain *= p.gain;
+                (pan, lowpass_hz) = (p.pan, p.lowpass_hz);
+            }
+        }
     }
     Mix {
         gain,
@@ -239,8 +269,10 @@ pub struct Audio {
     clips: Box<dyn ClipSource>,
     pub(crate) slots: Vec<Slot>,
     free: Vec<u32>,
-    listener: Listener,
+    pub(crate) listener: Listener,
     pub(crate) mixing: Mixing,
+    /// The acoustic path, while it is on.
+    pub(crate) acoustic: Option<AcousticState>,
     missing: BTreeSet<String>,
     /// Whether a missing or refused clip plays its built-in default.
     fallback: bool,
@@ -283,6 +315,7 @@ impl Audio {
             free: Vec::new(),
             listener: Listener::default(),
             mixing: Mixing::default(),
+            acoustic: None,
             missing: BTreeSet::new(),
             fallback: true,
             bed: None,
@@ -395,7 +428,7 @@ impl Audio {
             feed: Some(feed.clone()),
             ..Live::new("feed", pos, bus, true, volume.clamp(0.0, 1.0))
         };
-        self.launch(Source::Feed(feed), live)
+        self.launch(Source::Feed(feed), live, Start::default())
     }
 
     /// Starts `key` on `bus` at a given starting `volume`, instead of the
@@ -465,10 +498,20 @@ impl Audio {
         mix: Mix,
         from_s: f64,
         bus: Bus,
+        mut acoustic: Option<&mut AcousticVoice>,
         at_s: Option<f64>,
     ) -> Option<Channel> {
         let is_live = matches!(source, Source::Voice(_) | Source::Feed(_));
-        match self.play_on_backend(key, source, looping, mix, from_s, bus, at_s) {
+        match self.play_on_backend(
+            key,
+            source,
+            looping,
+            mix,
+            from_s,
+            bus,
+            acoustic.as_deref_mut(),
+            at_s,
+        ) {
             Ok(channel) => Some(channel),
             Err(err) => {
                 if is_live {
@@ -488,6 +531,7 @@ impl Audio {
                     mix,
                     0.0,
                     bus,
+                    acoustic,
                     at_s,
                 ) {
                     Ok(channel) => Some(channel),
@@ -500,7 +544,8 @@ impl Audio {
         }
     }
 
-    /// A sound on a bus with an insert goes through
+    /// A sound with an acoustic voice goes through
+    /// [`Backend::play_acoustic`]; one on a bus with an insert through
     /// [`Backend::play_inserted`]; otherwise `from_s` past the top goes
     /// through [`Backend::play_from`], and from the top through
     /// [`Backend::play`], as it always has. A start at a time on the audio
@@ -514,8 +559,23 @@ impl Audio {
         mix: Mix,
         from_s: f64,
         bus: Bus,
+        acoustic: Option<&mut AcousticVoice>,
         at_s: Option<f64>,
     ) -> Result<Channel, BackendError> {
+        if let Some(voice) = acoustic {
+            let dsp = self.acoustic_processor(voice);
+            let insert = self.mixing.inserts.get(&bus);
+            return self.backend.play_acoustic(
+                key,
+                source,
+                looping,
+                mix,
+                from_s.max(0.0),
+                insert,
+                dsp,
+                at_s,
+            );
+        }
         if let Some(at_s) = at_s {
             let insert = self.mixing.inserts.get(&bus);
             return self.backend.play_scheduled(
@@ -559,7 +619,7 @@ impl Audio {
             voice,
             ..Live::new(key, pos, bus, looping, volume)
         };
-        self.launch(source, live)
+        self.launch(source, live, Start::default())
     }
 
     /// Starts `key` on `bus` as `start` says: its own volume, pan and pitch
@@ -626,6 +686,7 @@ impl Audio {
             mix,
             from_s,
             bus,
+            None,
             at_s,
         ) {
             Ok(channel) => Ok(self.adopt(live, channel, mix, start)),
@@ -669,6 +730,10 @@ impl Audio {
 
     /// Gives a clip the backend took its slot, and its loop region.
     fn adopt(&mut self, mut live: Live, channel: Channel, mix: Mix, start: Start) -> Sound {
+        #[cfg(feature = "hrtf")]
+        if live.acoustic.as_ref().is_some_and(|v| v.hrtf.is_some()) {
+            self.reaim_acoustic(&mut live);
+        }
         live.channel = channel;
         live.sent = mix;
         let sound = self.alloc(live);
@@ -691,36 +756,26 @@ impl Audio {
     ) -> Sound {
         let mut live = self.live_for(key, keep.then(|| bytes.clone()), bus, start);
         live.pos = pos.filter(|p| p.is_finite());
+        self.launch(Source::Clip(bytes), live, start)
+    }
+
+    fn launch(&mut self, source: Source, mut live: Live, start: Start) -> Sound {
+        // Apply propagation before playback so the first block has the right mix.
+        self.prepare_acoustic(&mut live);
+        self.first_render(&mut live);
         let mix = self.mix_of(&live);
-        let from_s = offset(start);
         let at_s = self.scheduled(start);
         match self.play_with_fallback(
-            key,
-            Source::Clip(bytes),
+            &live.key,
+            source,
             live.looping,
             mix,
-            from_s,
-            bus,
+            offset(start),
+            live.bus,
+            live.acoustic.as_mut(),
             at_s,
         ) {
             Some(channel) => self.adopt(live, channel, mix, start),
-            None => Sound::NONE,
-        }
-    }
-
-    /// Plays `source` for `live` and gives it a slot, or returns
-    /// [`Sound::NONE`] if the backend would not take it.
-    fn launch(&mut self, source: Source, mut live: Live) -> Sound {
-        let mix = self.mix_of(&live);
-
-        match self.play_with_fallback(&live.key, source, live.looping, mix, 0.0, live.bus, None) {
-            Some(channel) => {
-                live.channel = channel;
-                live.sent = mix;
-                let sound = self.alloc(live);
-                self.note_started(sound, 0.0, 0.0);
-                sound
-            }
             None => Sound::NONE,
         }
     }
@@ -957,6 +1012,7 @@ impl Audio {
     /// ended channels and re-mixes positioned sounds against the listener
     /// and `occluded`.
     pub fn update(&mut self, occluded: &dyn Fn(Vec3) -> bool) {
+        self.leave_acoustic_scene();
         self.poll_open();
         self.backend.update();
         let listener = self.listener;
@@ -975,6 +1031,7 @@ impl Audio {
                 continue;
             }
             if let Some(pos) = live.pos {
+                bypass(live);
                 live.occluded = occluded(pos);
                 let gain = bus_gain_of(mixing, live.bus);
                 let mix = compute_mix(&listener, &spatial, gain, live);
