@@ -108,9 +108,18 @@ fn a_player_connects_and_disconnects_an_account() {
     h.press(Key::Return);
     assert_eq!(
         h.spoken(),
-        ["Connected to example.test as Ada. Enter disconnects this computer, Escape keeps it."]
+        ["Connected to example.test as Ada. Back, 1 of 2"]
     );
     assert_eq!(h.phase(), Some("connected"));
+    h.press(Key::Return);
+    h.frame(0.016);
+    assert_ne!(h.app.top_name(), "online_account", "Back leaves");
+    assert!(h.app.ctx.online.is_connected(), "and keeps the account");
+
+    h.press(Key::Return);
+    h.clear();
+    h.press(Key::Down);
+    assert_eq!(h.spoken(), ["Disconnect this computer, 2 of 2"]);
     h.clear();
     h.press(Key::Return);
     h.frame(0.016);
@@ -139,10 +148,7 @@ fn an_expired_code_offers_a_new_one() {
     h.press(Key::End);
     h.press(Key::Return);
     frames_until(&mut h, "Go to example.test and enter it.");
-    frames_until(
-        &mut h,
-        "The code expired. Enter asks for a new one, Escape goes back.",
-    );
+    frames_until(&mut h, "The code expired. Try again, 1 of 2");
     assert_eq!(h.phase(), Some("failed"));
     h.clear();
     h.press(Key::Return);
@@ -224,7 +230,7 @@ fn a_guest_plays_renames_connects_an_account_and_stops() {
     h.press(Key::End);
     h.clear();
     h.press(Key::Return);
-    assert_eq!(h.spoken(), ["Not playing online. Play as a guest, 1 of 2"]);
+    assert_eq!(h.spoken(), ["Not playing online. Play as a guest, 1 of 3"]);
     assert_eq!(h.phase(), Some("choosing"));
     h.clear();
     h.press(Key::Return);
@@ -238,7 +244,7 @@ fn a_guest_plays_renames_connects_an_account_and_stops() {
     h.press(Key::Return);
     assert_eq!(
         h.spoken(),
-        ["Playing as guest Copper Fox 12. New guest name, 1 of 3"]
+        ["Playing as guest Copper Fox 12. New guest name, 1 of 4"]
     );
     h.clear();
     h.press(Key::Return);
@@ -285,6 +291,7 @@ fn a_guest_can_stop_playing_online() {
     guest_frames_until(&mut h, "Playing as guest Copper Fox 12.");
     h.press(Key::Return);
     h.press(Key::Up);
+    h.press(Key::Up);
     h.clear();
     h.press(Key::Return);
     h.frame(0.016);
@@ -295,4 +302,29 @@ fn a_guest_can_stop_playing_online() {
     );
     assert!(!h.app.ctx.online.is_connected());
     assert!(!h.app.ctx.settings.online.guest);
+}
+
+#[test]
+fn back_leaves_while_a_code_waits() {
+    let mut h = Headless::<Linked>::new((), SettingsScreen::<Linked>::new());
+    h.app.ctx.online.set_transport(Arc::new(Script(Mutex::new(
+        vec![(
+            200,
+            json!({ "device_code": "d".repeat(64), "user_code": "ABCD-EF34", "interval": 60 }),
+        )]
+        .into(),
+    ))));
+    h.press(Key::End);
+    h.press(Key::Return);
+    frames_until(
+        &mut h,
+        "Go to example.test and enter it. Repeat the code, 1 of 2",
+    );
+    h.clear();
+    h.gesture(hearken_app::Gesture::FLICK_RIGHT);
+    assert_eq!(h.spoken(), ["Back, 2 of 2"]);
+    h.gesture(hearken_app::Gesture::DOUBLE_TAP);
+    h.frame(0.016);
+    assert_ne!(h.app.top_name(), "online_account");
+    assert!(!h.app.ctx.online.is_connected());
 }

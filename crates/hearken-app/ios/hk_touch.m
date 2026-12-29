@@ -1,9 +1,9 @@
 // The touch area: a clear view over SDL's own that VoiceOver focuses.
 //
-// When VoiceOver allows direct touch, the player's fingers reach the
-// game. The view also answers VoiceOver's own actions (activate,
-// escape, magic tap, the adjustable swipes, the three-finger scroll) for a
-// player who has turned direct touch off. Touches are passed up the
+// While VoiceOver's Direct Touch setting is on, the player's fingers reach
+// the game. The view also answers VoiceOver's own actions (activate,
+// escape, magic tap, Next and Previous in the actions menu, the three-finger
+// scroll) for a player who has turned direct touch off. Touches are passed up the
 // responder chain to SDL's view, which reports them as finger events; the
 // gestures are recognized in Rust (crates/hearken-app/src/touch.rs).
 //
@@ -174,15 +174,28 @@ static __weak HKTouchView *hk_touch_area;
     self.backgroundColor = UIColor.clearColor;
     self.multipleTouchEnabled = YES;
     self.isAccessibilityElement = YES;
-    self.accessibilityTraits =
-        UIAccessibilityTraitAllowsDirectInteraction | UIAccessibilityTraitAdjustable;
+    self.accessibilityTraits = UIAccessibilityTraitAllowsDirectInteraction;
     if (@available(iOS 17.0, *)) {
-        self.accessibilityDirectTouchOptions = UIAccessibilityDirectTouchOptionRequiresActivation;
+        // RequiresActivation would ask for a double tap each time VoiceOver
+        // focuses the game again, whatever the player's Direct Touch setting.
+        self.accessibilityDirectTouchOptions = UIAccessibilityDirectTouchOptionSilentOnTouch;
     }
+    self.accessibilityCustomActions = @[
+        [[UIAccessibilityCustomAction alloc] initWithName:NSLocalizedString(@"Next", nil)
+                                                  target:self
+                                                selector:@selector(nextRow:)],
+        [[UIAccessibilityCustomAction alloc] initWithName:NSLocalizedString(@"Previous", nil)
+                                                  target:self
+                                                selector:@selector(previousRow:)],
+    ];
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     [center addObserver:self
-               selector:@selector(voiceOverChanged:)
+               selector:@selector(focusGame:)
                    name:UIAccessibilityVoiceOverStatusDidChangeNotification
+                 object:nil];
+    [center addObserver:self
+               selector:@selector(focusGame:)
+                   name:UIApplicationDidBecomeActiveNotification
                  object:nil];
     [center addObserver:self
                selector:@selector(keyboardWillShow:)
@@ -243,8 +256,9 @@ static __weak HKTouchView *hk_touch_area;
     [self updateDirectTouch];
 }
 
-// VoiceOver came on: put its focus on the game.
-- (void)voiceOverChanged:(__unused NSNotification *)note {
+// VoiceOver came on, or the player came back from another app: put its
+// focus on the game.
+- (void)focusGame:(__unused NSNotification *)note {
     if (UIAccessibilityIsVoiceOverRunning()) {
         if (_field) {
             UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, _field);
@@ -376,12 +390,14 @@ static __weak HKTouchView *hk_touch_area;
     return YES;
 }
 
-- (void)accessibilityIncrement {
-    hk_touch_push(HK_INCREMENT);
+- (BOOL)nextRow:(__unused UIAccessibilityCustomAction *)action {
+    hk_touch_push(HK_DECREMENT);
+    return YES;
 }
 
-- (void)accessibilityDecrement {
-    hk_touch_push(HK_DECREMENT);
+- (BOOL)previousRow:(__unused UIAccessibilityCustomAction *)action {
+    hk_touch_push(HK_INCREMENT);
+    return YES;
 }
 
 - (BOOL)accessibilityPerformEscape {
