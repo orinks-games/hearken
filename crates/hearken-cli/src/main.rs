@@ -48,6 +48,7 @@ const USAGE: &str = "Usage: hearken new <name> [--template=menu|blank|multiplaye
                               [--whats-new=TEXT | --whats-new-file=FILE]
                               [--groups=all|internal|NAME,...] [--locale=LOCALE]
                               [--allow-empty-internal]
+       hearken sign-macos <app|zip> [--output=FILE] [--no-notarize]
        hearken seal-key [game] [--print]
        hearken update-key [game] [--print]
        hearken update [game]
@@ -274,6 +275,10 @@ fn main() -> ExitCode {
             Ok(options) => testflight::run_distribute(&options),
             Err(err) => Err(err),
         },
+        (Some("sign-macos"), 1, _) => match sign_macos_options(names[0], &flags) {
+            Ok(options) => macos_sign::run_sign_macos(&options),
+            Err(err) => Err(err),
+        },
         (Some("release"), 0 | 1, Ok(game)) => match release_options(&flags) {
             Some(options) => release_game(game, &options),
             None => Err(USAGE.to_string()),
@@ -436,6 +441,35 @@ fn ios_options(flags: &[&str]) -> Result<ios::Options, String> {
 }
 
 /// The flags of `hearken ios-distribute`, each at most once.
+fn sign_macos_options(
+    target: &str,
+    flags: &[&str],
+) -> Result<macos_sign::SignMacosOptions, String> {
+    let mut options = macos_sign::SignMacosOptions {
+        target: PathBuf::from(target),
+        ..macos_sign::SignMacosOptions::default()
+    };
+    for &flag in flags {
+        if flag == "--no-notarize" {
+            if options.no_notarize {
+                return Err("--no-notarize was passed twice.".into());
+            }
+            options.no_notarize = true;
+        } else if let Some(value) = flag.strip_prefix("--output=") {
+            if value.is_empty() {
+                return Err("--output= needs a file path.".into());
+            }
+            if options.output.is_some() {
+                return Err("--output= was passed twice.".into());
+            }
+            options.output = Some(PathBuf::from(value));
+        } else {
+            return Err(format!("Unknown flag for sign-macos: {flag}."));
+        }
+    }
+    Ok(options)
+}
+
 fn ios_distribute_options(flags: &[&str]) -> Result<testflight::DistributeOptions, String> {
     let mut options = testflight::DistributeOptions::default();
     let mut seen = Vec::new();
@@ -934,6 +968,27 @@ mod tests {
         );
         assert!(ios_distribute_options(&["--unknown"]).is_err());
         assert!(ios_distribute_options(&["--build=1", "--build=2"]).is_err());
+    }
+
+    #[test]
+    fn sign_macos_parses_its_flags() {
+        let basic = sign_macos_options("dist/game-macos.zip", &[]).unwrap();
+        assert_eq!(basic.target, PathBuf::from("dist/game-macos.zip"));
+        assert_eq!(basic.output, None);
+        assert!(!basic.no_notarize);
+
+        let full = sign_macos_options(
+            "dist/Game.app",
+            &["--output=dist/Game-signed.zip", "--no-notarize"],
+        )
+        .unwrap();
+        assert_eq!(full.target, PathBuf::from("dist/Game.app"));
+        assert_eq!(full.output, Some(PathBuf::from("dist/Game-signed.zip")));
+        assert!(full.no_notarize);
+
+        assert!(sign_macos_options("Game.app", &["--output="]).is_err());
+        assert!(sign_macos_options("Game.app", &["--no-notarize", "--no-notarize"]).is_err());
+        assert!(sign_macos_options("Game.app", &["--unknown"]).is_err());
     }
 
     #[test]

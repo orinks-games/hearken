@@ -1,0 +1,69 @@
+name: Setup Hearken CLI
+description: Installs hearken-cli from orinks-games/hearken, cached by the Hearken commit it builds from.
+inputs:
+  rev:
+    description: Explicit 40-character Hearken commit SHA to install. When omitted, reads the hearken rev from Cargo.toml (or Cargo.lock).
+    required: false
+    default: ""
+  cache-key-suffix:
+    description: Optional suffix appended to the cache key.
+    required: false
+    default: ""
+outputs:
+  rev:
+    description: Resolved Hearken commit SHA used to install hearken-cli.
+    value: ${{ steps.rev.outputs.rev }}
+  bin-dir:
+    description: Directory containing the installed hearken binary.
+    value: ${{ steps.rev.outputs.root }}/bin
+runs:
+  using: composite
+  steps:
+    - id: rev
+      shell: bash
+      env:
+        INPUT_REV: ${{ inputs.rev }}
+      run: |
+        set -euo pipefail
+        rev="$INPUT_REV"
+        if [ -z "$rev" ] && [ -f Cargo.toml ]; then
+          rev="$(sed -n 's/^hearken = {.*rev = "\([0-9a-f]\{40\}\)".*/\1/p' Cargo.toml | head -n1)"
+        fi
+        if [ -z "$rev" ] && [ -f Cargo.lock ]; then
+          rev="$(awk '
+            /name = "hearken"/ { in_pkg = 1; next }
+            in_pkg && /^source = "git\+https:\/\/github\.com\/orinks-games\/hearken/ {
+              if (match($0, /#[0-9a-f]{40}/)) {
+                print substr($0, RSTART + 1, 40)
+                exit
+              }
+            }
+            /^$/ { in_pkg = 0 }
+          ' Cargo.lock)"
+        fi
+        if ! [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::Could not determine a 40-character Hearken commit SHA (pass rev input or pin hearken in Cargo.toml / Cargo.lock)."
+          exit 1
+        fi
+        echo "rev=$rev" >> "$GITHUB_OUTPUT"
+        echo "root=$RUNNER_TOOL_CACHE/hearken-cli-$rev" >> "$GITHUB_OUTPUT"
+
+    - id: cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.rev.outputs.root }}
+        key: hearken-cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.rev.outputs.rev }}${{ inputs.cache-key-suffix }}
+
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        REV: ${{ steps.rev.outputs.rev }}
+        ROOT: ${{ steps.rev.outputs.root }}
+      run: cargo install --locked --git https://github.com/orinks-games/hearken --rev "$REV" --root "$ROOT" hearken-cli
+
+    - shell: bash
+      env:
+        ROOT: ${{ steps.rev.outputs.root }}
+      run: |
+        echo "$ROOT/bin" >> "$GITHUB_PATH"
+        "$ROOT/bin/hearken" --version || ls "$ROOT/bin"
