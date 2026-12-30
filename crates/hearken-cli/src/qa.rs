@@ -2107,19 +2107,28 @@ fn has_agent_server_feature(cargo_toml: &str) -> bool {
 }
 
 fn find_built_binary(folder: &Path) -> Result<PathBuf, String> {
-    let profile_dir = folder.join("target").join("debug");
     let cargo_toml = folder.join("Cargo.toml");
     let text = fs::read_to_string(&cargo_toml)
         .map_err(|e| format!("Could not read {}: {e}", cargo_toml.display()))?;
-    if let Some(pkg) = parse_package_name(&text) {
-        let candidate = profile_dir.join(format!("{pkg}{}", std::env::consts::EXE_SUFFIX));
-        if candidate.is_file() {
-            return Ok(candidate);
+    let bin_name =
+        parse_package_name(&text).map(|pkg| format!("{pkg}{}", std::env::consts::EXE_SUFFIX));
+    if let Some(bin_name) = bin_name {
+        if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
+            let candidate = PathBuf::from(target_dir).join("debug").join(&bin_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+        for dir in folder.ancestors() {
+            let candidate = dir.join("target").join("debug").join(&bin_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
         }
     }
     Err(format!(
-        "Could not locate built game binary in {}; pass --binary=PATH or set `binary` in {DEFAULT_CONFIG_FILE}.",
-        profile_dir.display()
+        "Could not locate built game binary for {}; pass --binary=PATH or set `binary` in {DEFAULT_CONFIG_FILE}.",
+        folder.display()
     ))
 }
 
