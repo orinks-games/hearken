@@ -101,7 +101,7 @@ on:
         required: false
         default: true
       artifact-path:
-        description: Optional newline-separated path/glob(s) to upload (defaults to `<working-directory>/dist/*`)
+        description: Optional newline-separated path/glob(s) to upload (defaults to `<working-directory>/dist/*.zip` and `*.tar.gz`)
         type: string
         required: false
         default: ""
@@ -338,12 +338,23 @@ jobs:
             }
           }
 
-      - name: Upload platform artifacts
-        if: inputs.upload-artifacts && (runner.os != 'macOS' || inputs.upload-macos-artifact)
+      - name: Upload platform artifacts (default archives)
+        if: inputs.upload-artifacts && inputs.artifact-path == '' && (runner.os != 'macOS' || inputs.upload-macos-artifact)
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.artifact-prefix }}-${{ matrix.platform }}
-          path: ${{ inputs.artifact-path != '' && inputs.artifact-path || format('{0}/dist/*', inputs.working-directory) }}
+          path: |
+            ${{ inputs.working-directory }}/dist/*.zip
+            ${{ inputs.working-directory }}/dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: ${{ inputs.artifact-retention-days }}
+
+      - name: Upload platform artifacts (custom path)
+        if: inputs.upload-artifacts && inputs.artifact-path != '' && (runner.os != 'macOS' || inputs.upload-macos-artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact-prefix }}-${{ matrix.platform }}
+          path: ${{ inputs.artifact-path }}
           if-no-files-found: error
           retention-days: ${{ inputs.artifact-retention-days }}
 
