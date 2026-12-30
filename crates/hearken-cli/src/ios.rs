@@ -139,27 +139,32 @@ pub fn release(project: &Project, options: &Options) -> Result<PathBuf, String> 
         ));
     }
 
-    // Validate the "What to Test" note before spending time building.
-    let tf_groups = match &options.groups {
-        Some(sel) => sel.clone(),
-        None => match env_trimmed(crate::testflight::GROUPS_ENV) {
-            Some(raw) => crate::testflight::GroupSelection::parse(&raw)?,
-            None => crate::testflight::GroupSelection::All,
-        },
+    // Validate the "What to Test" note before spending time building when uploading.
+    let tf_config = if options.upload {
+        let tf_groups = match &options.groups {
+            Some(sel) => sel.clone(),
+            None => match env_trimmed(crate::testflight::GROUPS_ENV) {
+                Some(raw) => crate::testflight::GroupSelection::parse(&raw)?,
+                None => crate::testflight::GroupSelection::All,
+            },
+        };
+        let tf_locale = options
+            .locale
+            .clone()
+            .or_else(|| env_trimmed(crate::testflight::LOCALE_ENV))
+            .unwrap_or_else(|| crate::testflight::DEFAULT_LOCALE.to_string());
+        let raw_note = crate::testflight::resolve_whats_new(
+            options.whats_new.as_deref(),
+            options.whats_new_file.as_deref(),
+        )?;
+        let tf_note = crate::testflight::checked_whats_new(
+            raw_note.as_deref(),
+            tf_groups.includes_external(),
+        )?;
+        Some((tf_note, tf_locale, tf_groups))
+    } else {
+        None
     };
-    let tf_locale = options
-        .locale
-        .clone()
-        .or_else(|| env_trimmed(crate::testflight::LOCALE_ENV))
-        .unwrap_or_else(|| crate::testflight::DEFAULT_LOCALE.to_string());
-    let raw_note = crate::testflight::resolve_whats_new(
-        options.whats_new.as_deref(),
-        options.whats_new_file.as_deref(),
-    )?;
-    let tf_note = crate::testflight::checked_whats_new(
-        raw_note.as_deref(),
-        options.upload && tf_groups.includes_external(),
-    )?;
 
     let dist = project.dir.join("dist");
     let work = dist.join("ios-work");
@@ -248,7 +253,7 @@ pub fn release(project: &Project, options: &Options) -> Result<PathBuf, String> 
              tool signs it again before a device runs it. For TestFlight, pass --sign-identity."
         );
     }
-    if options.upload {
+    if let Some((tf_note, tf_locale, tf_groups)) = tf_config {
         crate::ios_signing::upload(&ipa)?;
         if let Some(api) = &connect {
             let short_version = store_version(&project.version);
