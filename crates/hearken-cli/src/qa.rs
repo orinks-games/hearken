@@ -1255,8 +1255,8 @@ pub struct LogMetrics {
     pub speech_queued: usize,
     pub speech_silenced: usize,
     pub sound_events: Vec<(f64, String)>,
-    pub key_down_events: Vec<(f64, String)>,
-    pub silenced_times: Vec<f64>,
+    pub key_down_events: Vec<(usize, f64, String)>,
+    pub silenced_times: Vec<(usize, f64)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1291,11 +1291,11 @@ pub fn verify_recording(opts: &VerifyRecordingOptions) -> Result<RecordingReport
         }
         if let Some(key) = &opts.silence_key {
             let wanted = key.to_lowercase();
-            let presses: Vec<f64> = log_metrics
+            let presses: Vec<(usize, f64)> = log_metrics
                 .key_down_events
                 .iter()
-                .filter(|(_, k)| k.to_lowercase() == wanted)
-                .map(|(t, _)| *t)
+                .filter(|(_, _, k)| k.to_lowercase() == wanted)
+                .map(|(idx, t, _)| (*idx, *t))
                 .collect();
             if presses.is_empty() {
                 return Err(format!(
@@ -1304,16 +1304,18 @@ pub fn verify_recording(opts: &VerifyRecordingOptions) -> Result<RecordingReport
                 ));
             }
             const MAX_SILENCE_RESPONSE_SECONDS: f64 = 0.5;
-            let silenced_after = presses.iter().any(|&t_key| {
-                log_metrics.silenced_times.iter().any(|&t_sil| {
-                    t_sil + 1e-6 >= t_key && t_sil <= t_key + MAX_SILENCE_RESPONSE_SECONDS
+            let silenced_after = presses.iter().any(|&(key_idx, t_key)| {
+                log_metrics.silenced_times.iter().any(|&(sil_idx, t_sil)| {
+                    sil_idx > key_idx
+                        && t_sil + 1e-6 >= t_key
+                        && t_sil <= t_key + MAX_SILENCE_RESPONSE_SECONDS
                 })
             });
             if !silenced_after {
                 return Err(format!(
                     "{}: silence key `{key}` pressed at {:.3}s did not trigger `speech: silenced` within {MAX_SILENCE_RESPONSE_SECONDS:.2}s",
                     log_path.display(),
-                    presses[0]
+                    presses[0].1
                 ));
             }
         }
@@ -1510,7 +1512,7 @@ pub fn analyze_recording_log(path: &Path) -> Result<LogMetrics, String> {
             let speech = speech.trim();
             if speech == "silenced" {
                 speech_silenced += 1;
-                silenced_times.push(ts);
+                silenced_times.push((total_events, ts));
             } else {
                 for tok in speech.split_whitespace() {
                     if let Some(ch) = tok.strip_prefix("channel=") {
@@ -1532,12 +1534,12 @@ pub fn analyze_recording_log(path: &Path) -> Result<LogMetrics, String> {
         } else if let Some(key_rest) = body.strip_prefix("key:") {
             let parts: Vec<&str> = key_rest.split_whitespace().collect();
             if parts.len() >= 3 && parts[1] == "down" {
-                key_down_events.push((ts, parts[2].to_string()));
+                key_down_events.push((total_events, ts, parts[2].to_string()));
             }
         } else if let Some((_, key_name)) = body.split_once("key down:") {
             let k = key_name.trim();
             if !k.is_empty() {
-                key_down_events.push((ts, k.to_string()));
+                key_down_events.push((total_events, ts, k.to_string()));
             }
         }
     }
@@ -2114,7 +2116,13 @@ fn find_built_binary(folder: &Path) -> Result<PathBuf, String> {
         parse_package_name(&text).map(|pkg| format!("{pkg}{}", std::env::consts::EXE_SUFFIX));
     if let Some(bin_name) = bin_name {
         if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
-            let candidate = PathBuf::from(target_dir).join("debug").join(&bin_name);
+            let target_path = PathBuf::from(target_dir);
+            let resolved = if target_path.is_absolute() {
+                target_path
+            } else {
+                folder.join(target_path)
+            };
+            let candidate = resolved.join("debug").join(&bin_name);
             if candidate.is_file() {
                 return Ok(candidate);
             }
@@ -2833,6 +2841,33 @@ mod tests {
         .unwrap_err();
         assert!(
             err.contains("missing required sound cue"),
+            "unexpected err: {err}"
+        );
+
+        // A `speech: silenced` logged BEFORE the key press at the same timestamp must not pass.
+        fs::write(
+            &log,
+            "[    0.050] said: Title\n\
+             [    0.100] speech: silenced\n\
+             [    0.100] agent key down: f2\n",
+        )
+        .unwrap();
+        let err = verify_recording(&VerifyRecordingOptions {
+            target: base.clone(),
+            min_rms: DEFAULT_MIN_RMS,
+            min_seconds: 0.5,
+            min_spoken: 1,
+            min_channels: 2,
+            max_peak: Some(0.95),
+            max_clipped_samples: Some(0),
+            windows: Vec::new(),
+            require_silenced: true,
+            silence_key: Some("f2".into()),
+            no_audio: false,
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("did not trigger `speech: silenced`"),
             "unexpected err: {err}"
         );
 
