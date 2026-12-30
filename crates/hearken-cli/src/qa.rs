@@ -1291,30 +1291,30 @@ pub fn verify_recording(opts: &VerifyRecordingOptions) -> Result<RecordingReport
         }
         if let Some(key) = &opts.silence_key {
             let wanted = key.to_lowercase();
-            let pressed_at = log_metrics
+            let presses: Vec<f64> = log_metrics
                 .key_down_events
                 .iter()
-                .find(|(_, k)| k.to_lowercase() == wanted)
-                .map(|(t, _)| *t);
-            match pressed_at {
-                None => {
-                    return Err(format!(
-                        "{}: silence key `{key}` was never pressed in the recording log",
-                        log_path.display()
-                    ));
-                }
-                Some(t_key) => {
-                    let silenced_after = log_metrics
-                        .silenced_times
-                        .iter()
-                        .any(|&t_sil| t_sil + 1e-6 >= t_key);
-                    if !silenced_after {
-                        return Err(format!(
-                            "{}: silence key `{key}` pressed at {t_key:.3}s did not trigger `speech: silenced`",
-                            log_path.display()
-                        ));
-                    }
-                }
+                .filter(|(_, k)| k.to_lowercase() == wanted)
+                .map(|(t, _)| *t)
+                .collect();
+            if presses.is_empty() {
+                return Err(format!(
+                    "{}: silence key `{key}` was never pressed in the recording log",
+                    log_path.display()
+                ));
+            }
+            const MAX_SILENCE_RESPONSE_SECONDS: f64 = 0.5;
+            let silenced_after = presses.iter().any(|&t_key| {
+                log_metrics.silenced_times.iter().any(|&t_sil| {
+                    t_sil + 1e-6 >= t_key && t_sil <= t_key + MAX_SILENCE_RESPONSE_SECONDS
+                })
+            });
+            if !silenced_after {
+                return Err(format!(
+                    "{}: silence key `{key}` pressed at {:.3}s did not trigger `speech: silenced` within {MAX_SILENCE_RESPONSE_SECONDS:.2}s",
+                    log_path.display(),
+                    presses[0]
+                ));
             }
         }
     }
@@ -2809,7 +2809,7 @@ mod tests {
 
         // Requiring a sound cue that did not occur in [0.0, 0.4] must fail.
         let err = verify_recording(&VerifyRecordingOptions {
-            target: base,
+            target: base.clone(),
             min_rms: DEFAULT_MIN_RMS,
             min_seconds: 0.5,
             min_spoken: 1,
@@ -2833,6 +2833,33 @@ mod tests {
         .unwrap_err();
         assert!(
             err.contains("missing required sound cue"),
+            "unexpected err: {err}"
+        );
+
+        // An unrelated `speech: silenced` well after the key press must not pass.
+        fs::write(
+            &log,
+            "[    0.050] said: Title\n\
+             [    0.100] agent key down: f2\n\
+             [    0.950] speech: silenced\n",
+        )
+        .unwrap();
+        let err = verify_recording(&VerifyRecordingOptions {
+            target: base,
+            min_rms: DEFAULT_MIN_RMS,
+            min_seconds: 0.5,
+            min_spoken: 1,
+            min_channels: 2,
+            max_peak: Some(0.95),
+            max_clipped_samples: Some(0),
+            windows: Vec::new(),
+            require_silenced: true,
+            silence_key: Some("f2".into()),
+            no_audio: false,
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("did not trigger `speech: silenced`"),
             "unexpected err: {err}"
         );
     }
