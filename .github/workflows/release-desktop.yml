@@ -286,6 +286,7 @@ jobs:
         if: always() && runner.os == 'macOS' && steps.macos-sign-check.outputs.ready == 'true'
         uses: orinks-games/hearken/.github/actions/apple-keychain@67db5a5cb7010c2ce3562162efe9b2a3784ad9f4
         with:
+          mode: macos
           cleanup: "true"
           keychain-name: ${{ inputs.keychain-name }}
 
