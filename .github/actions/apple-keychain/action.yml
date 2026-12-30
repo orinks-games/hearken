@@ -1,0 +1,201 @@
+name: Apple signing keychain
+description: Imports an Apple Distribution (iOS) or Developer ID (macOS) certificate into a throwaway keychain, installs Apple intermediate CAs, and optionally decodes an App Store Connect .p8 API key.
+
+inputs:
+  mode:
+    description: "Signing mode: ios (Apple Distribution + WWDR G3/G6) or macos (Developer ID Application + DeveloperIDG2CA)"
+    required: false
+    default: "ios"
+  cert-p12-base64:
+    description: "Base64-encoded PKCS#12 (.p12) signing certificate and private key"
+    required: false
+    default: ""
+  cert-password:
+    description: "Password for the PKCS#12 (.p12) file"
+    required: false
+    default: ""
+  team-id:
+    description: "Expected 10-character Apple Developer Team ID; fails if the imported identity belongs to another team"
+    required: false
+    default: ""
+  asc-key-id:
+    description: "Optional App Store Connect API Key ID"
+    required: false
+    default: ""
+  asc-issuer-id:
+    description: "Optional App Store Connect API Issuer ID"
+    required: false
+    default: ""
+  asc-key-p8-base64:
+    description: "Optional base64-encoded App Store Connect AuthKey_*.p8 file"
+    required: false
+    default: ""
+  keychain-name:
+    description: "Filename for the throwaway keychain under RUNNER_TEMP"
+    required: false
+    default: "hearken-signing.keychain-db"
+  cleanup:
+    description: "Set to true in an if: always() step to delete the throwaway keychain, .p8 key, and provisioning profiles"
+    required: false
+    default: "false"
+
+outputs:
+  keychain-path:
+    description: "Path to the throwaway keychain"
+    value: ${{ steps.setup.outputs.keychain-path }}
+  identity:
+    description: "Full codesigning identity name matching the expected team"
+    value: ${{ steps.setup.outputs.identity }}
+  identity-sha1:
+    description: "40-character SHA-1 hash of the matched codesigning identity"
+    value: ${{ steps.setup.outputs.identity-sha1 }}
+  cert-pem-path:
+    description: "Path to the extracted public certificate PEM"
+    value: ${{ steps.setup.outputs.cert-pem-path }}
+  asc-key-path:
+    description: "Path to the decoded AuthKey_<id>.p8 file (when asc-key-p8-base64 was provided)"
+    value: ${{ steps.setup.outputs.asc-key-path }}
+
+runs:
+  using: composite
+  steps:
+    - id: setup
+      if: ${{ inputs.cleanup != 'true' }}
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        CERT_P12_BASE64: ${{ inputs.cert-p12-base64 }}
+        CERT_PASSWORD: ${{ inputs.cert-password }}
+        TEAM_ID: ${{ inputs.team-id }}
+        ASC_KEY_ID: ${{ inputs.asc-key-id }}
+        ASC_ISSUER_ID: ${{ inputs.asc-issuer-id }}
+        ASC_KEY_P8_BASE64: ${{ inputs.asc-key-p8-base64 }}
+        KEYCHAIN_NAME: ${{ inputs.keychain-name }}
+      run: |
+        set -euo pipefail
+
+        if [ "$MODE" != "ios" ] && [ "$MODE" != "macos" ]; then
+          echo "::error::apple-keychain mode must be 'ios' or 'macos' (got: $MODE)."
+          exit 1
+        fi
+        for var in CERT_P12_BASE64 CERT_PASSWORD TEAM_ID; do
+          if [ -z "${!var}" ]; then
+            echo "::error::apple-keychain requires $var."
+            exit 1
+          fi
+        done
+
+        work_dir="$RUNNER_TEMP/apple-keychain"
+        mkdir -p "$work_dir"
+        chmod 700 "$work_dir"
+
+        keychain="$RUNNER_TEMP/$KEYCHAIN_NAME"
+        keychain_password="$(uuidgen)"
+        echo "::add-mask::$keychain_password"
+
+        security create-keychain -p "$keychain_password" "$keychain"
+        security set-keychain-settings -lut 21600 "$keychain"
+        security unlock-keychain -p "$keychain_password" "$keychain"
+
+        p12="$work_dir/signing.p12"
+        printf '%s' "$CERT_P12_BASE64" | tr -d '\r\n' | base64 --decode > "$p12"
+        chmod 600 "$p12"
+        if ! security import "$p12" -k "$keychain" -f pkcs12 \
+            -P "$CERT_PASSWORD" -T /usr/bin/codesign; then
+          rm -f "$p12"
+          echo "::error::The keychain refused the PKCS#12 certificate. Check the password and export with openssl pkcs12 -export -legacy."
+          exit 1
+        fi
+        rm -f "$p12"
+
+        if [ "$MODE" = "ios" ]; then
+          for ca in AppleWWDRCAG3 AppleWWDRCAG6; do
+            if curl -fsSL "https://www.apple.com/certificateauthority/$ca.cer" -o "$work_dir/$ca.cer"; then
+              security import "$work_dir/$ca.cer" -k "$keychain" || true
+            fi
+          done
+          prefix="Apple Distribution:"
+        else
+          curl -fsSL "https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer" \
+            -o "$work_dir/DeveloperIDG2CA.cer"
+          security import "$work_dir/DeveloperIDG2CA.cer" -k "$keychain" || true
+          prefix="Developer ID Application:"
+        fi
+
+        security set-key-partition-list -S apple-tool:,apple: -s \
+          -k "$keychain_password" "$keychain" >/dev/null
+        security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+
+        identities="$(security find-identity -v -p codesigning "$keychain")"
+        match_line="$(printf '%s\n' "$identities" \
+          | grep -F "\"$prefix" \
+          | grep -F "($TEAM_ID)\"" \
+          | head -n1 || true)"
+        if [ -z "$match_line" ]; then
+          printf '%s\n' "$identities"
+          echo "::error::No $prefix signing identity for team $TEAM_ID found in the imported certificate."
+          exit 1
+        fi
+
+        identity="$(printf '%s\n' "$match_line" | sed -n 's/.*"\(.*\)".*/\1/p')"
+        identity_sha1="$(printf '%s\n' "$match_line" | awk '{print $2}')"
+
+        cert_pem="$work_dir/signing.cert.pem"
+        security find-certificate -a -Z -p "$keychain" | awk -v id="$identity_sha1" '
+          /^SHA-1 hash:/ { keep = ($3 == id) }
+          keep' | sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/p' \
+          > "$cert_pem"
+        test -s "$cert_pem"
+
+        asc_key_path=""
+        if [ -n "$ASC_KEY_P8_BASE64" ]; then
+          if [ -z "$ASC_KEY_ID" ]; then
+            echo "::error::asc-key-id is required when asc-key-p8-base64 is provided."
+            exit 1
+          fi
+          asc_key_path="$work_dir/AuthKey_${ASC_KEY_ID}.p8"
+          printf '%s' "$ASC_KEY_P8_BASE64" | tr -d '\r\n' | base64 --decode > "$asc_key_path"
+          chmod 600 "$asc_key_path"
+        fi
+
+        {
+          echo "keychain-path=$keychain"
+          echo "identity=$identity"
+          echo "identity-sha1=$identity_sha1"
+          echo "cert-pem-path=$cert_pem"
+          echo "asc-key-path=$asc_key_path"
+        } >> "$GITHUB_OUTPUT"
+
+        {
+          echo "APPLE_KEYCHAIN_PATH=$keychain"
+          if [ "$MODE" = "ios" ]; then
+            echo "IOS_SIGN_IDENTITY=$identity"
+            echo "IOS_SIGN_KEYCHAIN=$keychain"
+          else
+            echo "MACOS_SIGN_IDENTITY=$identity"
+            echo "MACOS_SIGN_KEYCHAIN=$keychain"
+            if [ -n "$asc_key_path" ]; then
+              echo "MACOS_NOTARY_KEY_PATH=$asc_key_path"
+              echo "MACOS_NOTARY_KEY_ID=$ASC_KEY_ID"
+              echo "MACOS_NOTARY_ISSUER_ID=$ASC_ISSUER_ID"
+            fi
+          fi
+          if [ -n "$asc_key_path" ]; then
+            echo "ASC_KEY_PATH=$asc_key_path"
+          fi
+        } >> "$GITHUB_ENV"
+
+        echo "Imported $identity ($identity_sha1) into throwaway keychain."
+
+    - name: Remove signing material
+      if: ${{ inputs.cleanup == 'true' }}
+      shell: bash
+      env:
+        KEYCHAIN_NAME: ${{ inputs.keychain-name }}
+      run: |
+        keychain="${APPLE_KEYCHAIN_PATH:-$RUNNER_TEMP/$KEYCHAIN_NAME}"
+        if [ -n "$keychain" ] && [ -f "$keychain" ]; then
+          security delete-keychain "$keychain" || true
+        fi
+        rm -rf "$RUNNER_TEMP/apple-keychain" \
+          "$HOME/Library/MobileDevice/Provisioning Profiles"/*.mobileprovision

@@ -26,6 +26,7 @@ mod project;
 mod release;
 mod rules_module;
 mod seal_key;
+mod testflight;
 mod update;
 mod update_key;
 
@@ -39,7 +40,13 @@ const USAGE: &str = "Usage: hearken new <name> [--template=menu|blank|multiplaye
        hearken release [game] [--channel=NAME] [--notes=FILE] [--label=NAME]
        hearken release [game] --ios [--build=N] [--sign-identity=NAME]
                               [--profile=FILE] [--upload]
+                              [--whats-new=TEXT | --whats-new-file=FILE]
+                              [--groups=all|internal|NAME,...] [--locale=LOCALE]
        hearken release [game] --ios --simulator [--udid=UDID] [--no-launch]
+       hearken ios-distribute [--check-notes] [--bundle-id=ID] [--build=N]
+                              [--ipa=FILE] [--whats-new=TEXT | --whats-new-file=FILE]
+                              [--groups=all|internal|NAME,...] [--locale=LOCALE]
+                              [--allow-empty-internal]
        hearken seal-key [game] [--print]
        hearken update-key [game] [--print]
        hearken update [game]
@@ -258,10 +265,14 @@ fn main() -> ExitCode {
         (Some("play"), 0 | 1, Ok(game)) => play(game, &flags),
         (Some("release"), 0 | 1, Ok(game)) if platform == Platform::Ios => {
             match ios_options(&flags) {
-                Some(options) => release_ios(game, &options),
-                None => Err(USAGE.to_string()),
+                Ok(options) => release_ios(game, &options),
+                Err(err) => Err(err),
             }
         }
+        (Some("ios-distribute"), 0, _) => match ios_distribute_options(&flags) {
+            Ok(options) => testflight::run_distribute(&options),
+            Err(err) => Err(err),
+        },
         (Some("release"), 0 | 1, Ok(game)) => match release_options(&flags) {
             Some(options) => release_game(game, &options),
             None => Err(USAGE.to_string()),
@@ -386,19 +397,18 @@ fn release_options(flags: &[&str]) -> Option<release::Options> {
     Some(options)
 }
 
-/// The flags of `hearken release --ios`, each at most once; `None` for
-/// anything else.
-fn ios_options(flags: &[&str]) -> Option<ios::Options> {
+/// The flags of `hearken release --ios`, each at most once.
+fn ios_options(flags: &[&str]) -> Result<ios::Options, String> {
     let mut options = ios::Options::default();
     let mut seen = Vec::new();
     for flag in flags {
         let (name, value) = match flag.split_once('=') {
             Some((name, value)) if !value.is_empty() => (name, Some(value.to_string())),
-            Some(_) => return None,
+            Some(_) => return Err(USAGE.to_string()),
             None => (*flag, None),
         };
         if seen.contains(&name) {
-            return None;
+            return Err(USAGE.to_string());
         }
         seen.push(name);
         match (name, value) {
@@ -410,10 +420,53 @@ fn ios_options(flags: &[&str]) -> Option<ios::Options> {
             ("--build", Some(value)) => options.build = Some(value),
             ("--sign-identity", Some(value)) => options.identity = Some(value),
             ("--profile", Some(value)) => options.profile = Some(PathBuf::from(value)),
-            _ => return None,
+            ("--whats-new", Some(value)) => options.whats_new = Some(value),
+            ("--whats-new-file", Some(value)) => {
+                options.whats_new_file = Some(PathBuf::from(value))
+            }
+            ("--locale", Some(value)) => options.locale = Some(value),
+            ("--groups", Some(value)) => {
+                options.groups = Some(testflight::GroupSelection::parse(&value)?);
+            }
+            _ => return Err(USAGE.to_string()),
         }
     }
-    Some(options)
+    Ok(options)
+}
+
+/// The flags of `hearken ios-distribute`, each at most once.
+fn ios_distribute_options(flags: &[&str]) -> Result<testflight::DistributeOptions, String> {
+    let mut options = testflight::DistributeOptions::default();
+    let mut seen = Vec::new();
+    for flag in flags {
+        let (name, value) = match flag.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_string())),
+            None => (*flag, None),
+        };
+        if seen.contains(&name) {
+            return Err(USAGE.to_string());
+        }
+        seen.push(name);
+        match (name, value) {
+            ("--check-notes", None) => options.check_notes = true,
+            ("--allow-empty-internal", None) => options.allow_empty_internal = true,
+            ("--bundle-id", Some(value)) if !value.is_empty() => options.bundle_id = Some(value),
+            ("--build", Some(value)) if !value.is_empty() => options.build = Some(value),
+            ("--whats-new", Some(value)) => options.whats_new = Some(value),
+            ("--whats-new-file", Some(value)) if !value.is_empty() => {
+                options.whats_new_file = Some(PathBuf::from(value));
+            }
+            ("--locale", Some(value)) if !value.is_empty() => options.locale = Some(value),
+            ("--groups", Some(value)) => {
+                options.groups = Some(testflight::GroupSelection::parse(&value)?);
+            }
+            ("--ipa", Some(value)) if !value.is_empty() => {
+                options.ipa = Some(PathBuf::from(value));
+            }
+            _ => return Err(USAGE.to_string()),
+        }
+    }
+    Ok(options)
 }
 
 fn release_ios(game: Option<Game>, options: &ios::Options) -> Result<(), String> {
@@ -820,19 +873,65 @@ mod tests {
 
     #[test]
     fn release_for_ios_takes_its_own_flags() {
-        let options =
-            ios_options(&["--ios", "--build=42", "--sign-identity=ABC", "--upload"]).unwrap();
+        let options = ios_options(&[
+            "--ios",
+            "--build=42",
+            "--sign-identity=ABC",
+            "--upload",
+            "--whats-new=Try the new harbor route.",
+            "--groups=all",
+            "--locale=en-US",
+        ])
+        .unwrap();
         assert_eq!(options.build.as_deref(), Some("42"));
         assert_eq!(options.identity.as_deref(), Some("ABC"));
         assert!(options.upload && !options.simulator);
+        assert_eq!(
+            options.whats_new.as_deref(),
+            Some("Try the new harbor route.")
+        );
+        assert_eq!(options.groups, Some(testflight::GroupSelection::All));
+        assert_eq!(options.locale.as_deref(), Some("en-US"));
         let sim = ios_options(&["--ios", "--simulator", "--udid=X", "--no-launch"]).unwrap();
         assert!(sim.simulator && sim.no_launch);
         assert_eq!(sim.udid.as_deref(), Some("X"));
-        assert_eq!(ios_options(&["--ios", "--channel=beta"]), None);
-        assert_eq!(ios_options(&["--ios", "--build="]), None);
-        assert_eq!(ios_options(&["--ios", "--upload", "--upload"]), None);
+        assert!(ios_options(&["--ios", "--channel=beta"]).is_err());
+        assert!(ios_options(&["--ios", "--build="]).is_err());
+        assert!(ios_options(&["--ios", "--upload", "--upload"]).is_err());
         // Without --ios the release is the desktop one, flags unchanged.
         assert_eq!(release_options(&["--simulator"]), None);
+    }
+
+    #[test]
+    fn ios_distribute_takes_its_own_flags() {
+        let check =
+            ios_distribute_options(&["--check-notes", "--whats-new=Try the new harbor route."])
+                .unwrap();
+        assert!(check.check_notes);
+        assert_eq!(
+            check.whats_new.as_deref(),
+            Some("Try the new harbor route.")
+        );
+        let dist = ios_distribute_options(&[
+            "--bundle-id=net.orinks.wickets",
+            "--build=17",
+            "--whats-new-file=notes.txt",
+            "--groups=Friends,Beta",
+            "--locale=en-US",
+        ])
+        .unwrap();
+        assert_eq!(dist.bundle_id.as_deref(), Some("net.orinks.wickets"));
+        assert_eq!(dist.build.as_deref(), Some("17"));
+        assert_eq!(dist.whats_new_file, Some(PathBuf::from("notes.txt")));
+        assert_eq!(
+            dist.groups,
+            Some(testflight::GroupSelection::Named(vec![
+                "Friends".into(),
+                "Beta".into()
+            ]))
+        );
+        assert!(ios_distribute_options(&["--unknown"]).is_err());
+        assert!(ios_distribute_options(&["--build=1", "--build=2"]).is_err());
     }
 
     #[test]
