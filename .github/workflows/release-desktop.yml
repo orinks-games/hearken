@@ -21,7 +21,12 @@ on:
         required: false
         default: "release"
       release-args:
-        description: Arguments passed to `hearken release`
+        description: Additional arguments passed to `hearken release` (run inside working-directory)
+        type: string
+        required: false
+        default: "."
+      working-directory:
+        description: Game directory containing Cargo.toml where `hearken release` writes dist/
         type: string
         required: false
         default: "."
@@ -260,6 +265,7 @@ jobs:
 
       - name: Rebuild SDL2.dll if cache omitted it
         if: runner.os == 'Windows' && inputs.check-sdl2
+        working-directory: ${{ inputs.working-directory }}
         shell: bash
         run: |
           if [ -z "$(find target/release -maxdepth 1 -name SDL2.dll -print -quit 2>/dev/null)" ]; then
@@ -267,6 +273,7 @@ jobs:
           fi
 
       - name: Build release package
+        working-directory: ${{ inputs.working-directory }}
         shell: bash
         env:
           RELEASE_ARGS: ${{ inputs.release-args }}
@@ -292,6 +299,7 @@ jobs:
 
       - name: Verify SDL2.dll in Windows archive
         if: runner.os == 'Windows' && inputs.check-sdl2
+        working-directory: ${{ inputs.working-directory }}
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -318,7 +326,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.artifact-prefix }}-${{ matrix.platform }}
-          path: dist/*
+          path: ${{ inputs.working-directory }}/dist/*
           retention-days: ${{ inputs.artifact-retention-days }}
 
   publish:
