@@ -251,9 +251,11 @@ pub fn release(project: &Project, options: &Options) -> Result<PathBuf, String> 
     if options.upload {
         crate::ios_signing::upload(&ipa)?;
         if let Some(api) = &connect {
+            let short_version = store_version(&project.version);
             let summary = crate::testflight::distribute_build(
                 api,
                 bundle_id,
+                Some(&short_version),
                 &build,
                 tf_note.as_deref(),
                 &tf_locale,

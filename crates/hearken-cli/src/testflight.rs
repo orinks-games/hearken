@@ -84,6 +84,9 @@ pub struct DistributeOptions {
     pub check_notes: bool,
     /// Bundle ID override (otherwise read from `[package.metadata.hearken]`).
     pub bundle_id: Option<String>,
+    /// Short version (`CFBundleShortVersionString`, e.g. `1.2.0`) to disambiguate
+    /// builds when build numbers are reused across versions.
+    pub version: Option<String>,
     /// Build number (`CFBundleVersion`) already uploaded or being uploaded.
     pub build: Option<String>,
     /// Inline "What to Test" text.
@@ -678,6 +681,7 @@ pub(crate) fn select_external_groups(
 pub fn distribute_build(
     api: &Api,
     bundle_id: &str,
+    short_version: Option<&str>,
     build_number: &str,
     whats_new: Option<&str>,
     locale: &str,
@@ -685,7 +689,7 @@ pub fn distribute_build(
     wait_timeout: Duration,
 ) -> Result<DistributionSummary, String> {
     let app_id = api.app_id(bundle_id)?;
-    let build_id = api.wait_for_build(&app_id, build_number, wait_timeout)?;
+    let build_id = api.wait_for_build(&app_id, short_version, build_number, wait_timeout)?;
 
     let note_updated = if let Some(note) = whats_new {
         api.set_what_to_test(&build_id, note, locale)?;
@@ -789,6 +793,7 @@ pub fn run_distribute(options: &DistributeOptions) -> Result<(), String> {
     let summary = distribute_build(
         &api,
         &bundle_id,
+        options.version.as_deref(),
         &build_number,
         note.as_deref(),
         &locale,

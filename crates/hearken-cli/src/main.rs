@@ -43,8 +43,9 @@ const USAGE: &str = "Usage: hearken new <name> [--template=menu|blank|multiplaye
                               [--whats-new=TEXT | --whats-new-file=FILE]
                               [--groups=all|internal|NAME,...] [--locale=LOCALE]
        hearken release [game] --ios --simulator [--udid=UDID] [--no-launch]
-       hearken ios-distribute [--check-notes] [--bundle-id=ID] [--build=N]
-                              [--ipa=FILE] [--whats-new=TEXT | --whats-new-file=FILE]
+       hearken ios-distribute [--check-notes] [--bundle-id=ID] [--version=X.Y.Z]
+                              [--build=N] [--ipa=FILE]
+                              [--whats-new=TEXT | --whats-new-file=FILE]
                               [--groups=all|internal|NAME,...] [--locale=LOCALE]
                               [--allow-empty-internal]
        hearken seal-key [game] [--print]
@@ -451,6 +452,7 @@ fn ios_distribute_options(flags: &[&str]) -> Result<testflight::DistributeOption
             ("--check-notes", None) => options.check_notes = true,
             ("--allow-empty-internal", None) => options.allow_empty_internal = true,
             ("--bundle-id", Some(value)) if !value.is_empty() => options.bundle_id = Some(value),
+            ("--version", Some(value)) if !value.is_empty() => options.version = Some(value),
             ("--build", Some(value)) if !value.is_empty() => options.build = Some(value),
             ("--whats-new", Some(value)) => options.whats_new = Some(value),
             ("--whats-new-file", Some(value)) if !value.is_empty() => {

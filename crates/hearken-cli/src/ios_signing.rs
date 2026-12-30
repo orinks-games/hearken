@@ -539,17 +539,12 @@ impl Api {
     pub fn wait_for_build(
         &self,
         app_id: &str,
+        short_version: Option<&str>,
         build_number: &str,
         timeout: std::time::Duration,
     ) -> Result<String, String> {
         let deadline = std::time::Instant::now() + timeout;
-        let query = urlencode(&[
-            ("filter[app]", app_id),
-            ("filter[version]", build_number),
-            ("fields[builds]", "version,processingState"),
-            ("limit", "5"),
-        ]);
-        let path = format!("/v1/builds?{query}");
+        let path = build_lookup_path(app_id, short_version, build_number);
         let mut last_state = "not listed yet".to_string();
         loop {
             let reply = self.call("GET", &path, None)?;
@@ -643,6 +638,20 @@ impl Api {
         self.call("POST", "/v1/betaAppReviewSubmissions", Some(&body))?;
         Ok(())
     }
+}
+
+fn build_lookup_path(app_id: &str, short_version: Option<&str>, build_number: &str) -> String {
+    let mut params = vec![
+        ("filter[app]", app_id),
+        ("filter[version]", build_number),
+        ("fields[builds]", "version,processingState"),
+        ("sort", "-uploadedDate"),
+        ("limit", "5"),
+    ];
+    if let Some(version) = short_version {
+        params.push(("filter[preReleaseVersion.version]", version));
+    }
+    format!("/v1/builds?{}", urlencode(&params))
 }
 
 /// The serial number of the certificate behind a signing identity (its
