@@ -141,7 +141,8 @@ fn libraries(dir: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
-/// Every `.app` bundle under `dir` (not following symlinks), without descending into a bundle once found.
+/// Every `.app` bundle under `dir` (not following symlinks), ordered deepest-first
+/// so nested helper bundles are signed before their enclosing `.app`.
 fn find_app_bundles(dir: &Path, found: &mut Vec<PathBuf>) {
     let mut entries: Vec<(PathBuf, std::fs::FileType)> = std::fs::read_dir(dir)
         .into_iter()
@@ -154,16 +155,28 @@ fn find_app_bundles(dir: &Path, found: &mut Vec<PathBuf>) {
         if ft.is_symlink() || !ft.is_dir() {
             continue;
         }
+        find_app_bundles(&path, found);
         if path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("app"))
         {
             found.push(path);
-        } else {
-            find_app_bundles(&path, found);
         }
     }
+}
+
+/// Top-level `.app` bundles (those not nested inside another `.app`), for stapling.
+fn top_level_app_bundles(bundles: &[PathBuf]) -> Vec<PathBuf> {
+    bundles
+        .iter()
+        .filter(|candidate| {
+            !bundles
+                .iter()
+                .any(|other| other != *candidate && candidate.starts_with(other))
+        })
+        .cloned()
+        .collect()
 }
 
 fn codesign(identity: &str, keychain: &str, target: &Path) -> Command {
@@ -208,6 +221,11 @@ fn sign_with_identity(
     libs.sort();
     for lib in &libs {
         run(&mut codesign(identity, keychain, lib))?;
+    }
+    let mut nested = Vec::new();
+    find_app_bundles(app, &mut nested);
+    for helper in &nested {
+        run(&mut codesign(identity, keychain, helper))?;
     }
     // Signing the app signs its program and seals everything else in it.
     run(&mut codesign(identity, keychain, app))?;
@@ -440,8 +458,8 @@ pub fn run_sign_macos(options: &SignMacosOptions) -> Result<(), String> {
                     .arg(&unpacked)
                     .arg(&notary_zip))?;
                 if notarize(&notary_zip)? {
-                    for app in &apps {
-                        staple(app)?;
+                    for app in top_level_app_bundles(&apps) {
+                        staple(&app)?;
                     }
                 }
             }
@@ -497,7 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn find_app_bundles_locates_top_level_and_nested_without_descending_into_bundles() {
+    fn find_app_bundles_orders_nested_helpers_before_enclosing_bundle() {
         let dir = tempfile::tempdir().unwrap();
         let outer = dir.path().join("pkg").join("Game.app");
         let inner_helper = outer.join("Contents/Helpers/Helper.app");
@@ -507,7 +525,8 @@ mod tests {
 
         let mut found = Vec::new();
         find_app_bundles(dir.path(), &mut found);
-        assert_eq!(found, vec![sibling, outer]);
+        assert_eq!(found, vec![sibling.clone(), inner_helper, outer.clone()]);
+        assert_eq!(top_level_app_bundles(&found), vec![sibling, outer]);
     }
 
     #[test]
