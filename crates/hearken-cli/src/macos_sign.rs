@@ -123,28 +123,35 @@ fn classify_target(path: &Path) -> Result<TargetKind, String> {
 }
 
 /// Every library in the staged folder, signed before the executable.
+/// Does not follow symlinks so an archive cannot escape its unpack folder.
 fn libraries(dir: &Path, found: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if ft.is_dir() {
             libraries(&path, found);
-        } else if path.extension().is_some_and(|e| e == "dylib") {
+        } else if ft.is_file() && path.extension().is_some_and(|e| e == "dylib") {
             found.push(path);
         }
     }
 }
 
-/// Every `.app` bundle under `dir`, without descending into a bundle once found.
+/// Every `.app` bundle under `dir` (not following symlinks), without descending into a bundle once found.
 fn find_app_bundles(dir: &Path, found: &mut Vec<PathBuf>) {
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+    let mut entries: Vec<(PathBuf, std::fs::FileType)> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
-        .map(|e| e.path())
+        .filter_map(|e| e.file_type().ok().map(|ft| (e.path(), ft)))
         .collect();
-    entries.sort();
-    for path in entries {
-        if !path.is_dir() {
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (path, ft) in entries {
+        if ft.is_symlink() || !ft.is_dir() {
             continue;
         }
         if path
