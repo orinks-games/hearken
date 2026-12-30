@@ -159,6 +159,11 @@ jobs:
       - name: Agent server clippy
         if: runner.os == 'Linux'
         run: cargo clippy -p hearken-app --features agent-server --all-targets --locked -- -D warnings
+      - name: Hello Hearken offline audio QA smoke
+        if: runner.os == 'Linux'
+        run: |
+          cargo build -p hello-hearken --features agent-server --locked
+          cargo run -p hearken-cli --locked -- qa smoke template --binary=target/debug/hello-hearken --check-screen-names
       # Discord's real client is behind a feature too. Every runner, since
       # the pipe is a named pipe on Windows and a socket elsewhere.
       - name: Discord tests

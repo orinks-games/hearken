@@ -1,0 +1,47 @@
+{
+  "env": {
+    "HEARKEN_AUDIO_BACKEND": "offline",
+    "HEARKEN_TEST_NO_SPEECH": "1",
+    "SDL_VIDEODRIVER": "dummy",
+    "SDL_AUDIODRIVER": "dummy"
+  },
+  "require_audio": true,
+  "min_rms": 0.005,
+  "min_seconds": 0.8,
+  "min_spoken": 2,
+  "min_channels": 2,
+  "max_peak": 0.99,
+  "max_clipped_samples": 0,
+  "silence_key": "f2",
+  "check_silence_key": true,
+  "require_spoken_per_screen": true,
+  "screen_names": {
+    "trees": ["src"],
+    "prefix_trees": [],
+    "shared_names": []
+  },
+  "windows": [
+    {
+      "label": "practice-engine-and-beacon",
+      "start_seconds": 0.5,
+      "end_seconds": 2.0,
+      "min_rms": 0.005,
+      "max_peak": 0.99,
+      "min_sound_cues": 1,
+      "require_sound": "sfx/beacon"
+    }
+  ],
+  "steps": [
+    { "action": "wait", "seconds": 0.3 },
+    { "action": "assert_screen", "equals": "title" },
+    { "action": "assert_spoken", "contains": "Hello Hearken" },
+    { "action": "press", "key": "enter", "settle": 0.4 },
+    { "action": "assert_screen", "equals": "practice" },
+    { "action": "assert_spoken", "contains": "practice room" },
+    { "action": "press", "key": "space", "settle": 0.3 },
+    { "action": "assert_spoken", "contains": "1" },
+    { "action": "wait", "seconds": 1.0 },
+    { "action": "assert_silenced", "key": "f2", "settle": 0.2 },
+    { "action": "quit" }
+  ]
+}

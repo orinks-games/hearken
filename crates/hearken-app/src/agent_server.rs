@@ -384,6 +384,8 @@ pub struct AgentServer {
     heard: heard::Heard,
     /// `Ctx::said` when last read.
     said: u64,
+    /// `Ctx::speech_logged` when last read.
+    speech_logged: u64,
     /// `Ctx::changed` when last read.
     changed: u64,
     recording: Option<record::Recording>,
@@ -427,6 +429,7 @@ impl AgentServer {
             job: None,
             heard: heard::Heard::default(),
             said: 0,
+            speech_logged: 0,
             changed: 0,
             recording: None,
             lockstep: false,
@@ -689,6 +692,10 @@ impl AgentServer {
         let new = (ctx.said - self.said).min(ctx.transcript.len() as u64) as usize;
         self.said = ctx.said;
         let start = ctx.transcript.len() - new;
+        let new_speech =
+            (ctx.speech_logged - self.speech_logged).min(ctx.speech_events.len() as u64) as usize;
+        self.speech_logged = ctx.speech_logged;
+        let speech_start = ctx.speech_events.len() - new_speech;
         let sounds = ctx.audio.take_heard();
         let new_changes = (ctx.changed - self.changed).min(ctx.changes.len() as u64) as usize;
         self.changed = ctx.changed;
@@ -700,6 +707,9 @@ impl AgentServer {
             }
             for line in &ctx.transcript[start..] {
                 rec.said(self.wall, line);
+            }
+            for ev in &ctx.speech_events[speech_start..] {
+                rec.speech_event(self.wall, ev);
             }
             for s in &sounds {
                 rec.sound(self.wall, s);

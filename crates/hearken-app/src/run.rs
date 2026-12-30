@@ -61,11 +61,27 @@ fn say_and_exit<G: Game>(line: &str, code: i32) -> i32 {
 /// default. Runs entirely off the game loop, on `Audio::deferred`'s opener
 /// thread.
 fn open_backend<G: Game>() -> Result<Box<dyn Backend>, String> {
-    let silent_var = format!("{}_AUDIO_BACKEND", G::ENV_PREFIX);
-    let forced_silent = std::env::var(&silent_var).is_ok_and(|v| v.eq_ignore_ascii_case("silent"));
+    let game_var = format!("{}_AUDIO_BACKEND", G::ENV_PREFIX);
+    let requested = std::env::var(&game_var)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("HEARKEN_AUDIO_BACKEND")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        });
+    if requested
+        .as_deref()
+        .is_some_and(|v| v.eq_ignore_ascii_case("offline"))
+    {
+        return offline_backend();
+    }
+    let forced_silent = requested
+        .as_deref()
+        .is_some_and(|v| v.eq_ignore_ascii_case("silent"));
     let dummy_driver = std::env::var("SDL_AUDIODRIVER").is_ok_and(|v| v == "dummy");
     if forced_silent || dummy_driver {
-        log::info!("audio: using the silent backend ({silent_var}, or SDL_AUDIODRIVER=dummy)");
+        log::info!("audio: using the silent backend ({game_var}, HEARKEN_AUDIO_BACKEND, or SDL_AUDIODRIVER=dummy)");
         return Ok(Box::new(SilentBackend::default()));
     }
     if let Some(r) = G::audio_backend() {
@@ -75,6 +91,21 @@ fn open_backend<G: Game>() -> Result<Box<dyn Backend>, String> {
         return r;
     }
     default_backend(G::ENV_PREFIX)
+}
+
+#[cfg(feature = "kira")]
+fn offline_backend() -> Result<Box<dyn Backend>, String> {
+    let backend = KiraBackend::offline(48_000).map_err(|e| e.0)?;
+    log::info!("audio: using Kira offline mixer (48000 Hz)");
+    Ok(Box::new(backend))
+}
+
+#[cfg(not(feature = "kira"))]
+fn offline_backend() -> Result<Box<dyn Backend>, String> {
+    log::warn!(
+        "audio: offline backend requested without the `kira` feature; falling back to silent"
+    );
+    Ok(Box::new(SilentBackend::default()))
 }
 
 #[cfg(feature = "kira")]

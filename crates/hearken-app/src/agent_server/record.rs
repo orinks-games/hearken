@@ -101,6 +101,20 @@ impl Recording {
         self.line(clock, &format!("said: {line}"));
     }
 
+    pub(super) fn speech_event(&mut self, clock: f64, ev: &crate::ctx::SpeechEvent) {
+        match ev {
+            crate::ctx::SpeechEvent::Spoken { channel, interrupt } => {
+                self.line(
+                    clock,
+                    &format!("speech: channel={} interrupt={interrupt}", channel.as_str()),
+                );
+            }
+            crate::ctx::SpeechEvent::Silenced => {
+                self.line(clock, "speech: silenced");
+            }
+        }
+    }
+
     pub(super) fn sound(&mut self, clock: f64, s: &Heard) {
         self.line(clock, &format!("sound: {}", describe_sound(s)));
     }

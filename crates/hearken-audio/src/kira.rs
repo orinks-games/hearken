@@ -294,6 +294,7 @@ impl KiraBackend<kira::backend::mock::MockBackend> {
         let collected = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut settings = AudioManagerSettings::<kira::backend::mock::MockBackend>::default();
         settings.backend_settings.sample_rate = sample_rate.max(8_000);
+        settings.capacities.sub_track_capacity = CHANNELS;
         settings
             .main_track_builder
             .add_effect(Collector(collected.clone()));
