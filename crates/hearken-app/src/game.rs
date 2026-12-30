@@ -119,6 +119,14 @@ pub trait Game: Sized + 'static {
         None
     }
 
+    /// When the online menu for `menu` cannot play a room of `kind`, say
+    /// where to play it instead. Players can still manage or leave the
+    /// room. By default the menu's match opener handles every kind.
+    #[cfg(feature = "online")]
+    fn room_unavailable(_menu: &str, _kind: &str) -> Option<&'static str> {
+        None
+    }
+
     /// Chat for the screen named `top`: by default [`Game::chat`] for
     /// every screen. A collection whose games use different keys moves
     /// them here for the screens of one game.
