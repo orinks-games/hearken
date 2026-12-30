@@ -76,10 +76,15 @@ on:
         required: false
         default: ""
       cache-key:
-        description: Cache key passed to Swatinem/rust-cache
+        description: Job-scoped cache key passed to Swatinem/rust-cache (ignored when shared-cache-key is set)
         type: string
         required: false
         default: "release"
+      shared-cache-key:
+        description: Optional cross-job shared-key for Swatinem/rust-cache (omits job ID so nightly builds can warm release caches)
+        type: string
+        required: false
+        default: ""
       save-cache:
         description: Whether Swatinem/rust-cache saves the updated cache
         type: boolean
@@ -95,6 +100,11 @@ on:
         type: boolean
         required: false
         default: true
+      artifact-path:
+        description: Optional newline-separated path/glob(s) to upload (defaults to `<working-directory>/dist/*`)
+        type: string
+        required: false
+        default: ""
       artifact-retention-days:
         description: Retention days for uploaded workflow artifacts
         type: number
@@ -212,8 +222,15 @@ jobs:
         run: rustup show
 
       - uses: Swatinem/rust-cache@v2
+        if: inputs.shared-cache-key == ''
         with:
           key: ${{ inputs.cache-key }}
+          save-if: ${{ inputs.save-cache }}
+
+      - uses: Swatinem/rust-cache@v2
+        if: inputs.shared-cache-key != ''
+        with:
+          shared-key: ${{ inputs.shared-cache-key }}
           save-if: ${{ inputs.save-cache }}
 
       - name: Install hearken CLI
@@ -326,7 +343,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.artifact-prefix }}-${{ matrix.platform }}
-          path: ${{ inputs.working-directory }}/dist/*
+          path: ${{ inputs.artifact-path != '' && inputs.artifact-path || format('{0}/dist/*', inputs.working-directory) }}
           retention-days: ${{ inputs.artifact-retention-days }}
 
   publish:
