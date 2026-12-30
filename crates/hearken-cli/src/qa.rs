@@ -1519,19 +1519,34 @@ pub fn run_smoke(opts: &SmokeOptions) -> Result<(), String> {
         println!("{}", check_voiceover_status()?);
     }
 
-    let binary = resolve_binary(opts, &cfg)?;
-    let out_dir = opts
+    let folder = absolutize_path(&opts.folder)?;
+    let binary = absolutize_path(&resolve_binary(opts, &cfg, &folder)?)?;
+    let out_dir_raw = opts
         .out_dir
         .clone()
-        .unwrap_or_else(|| opts.folder.join("target").join("hearken-qa"));
+        .unwrap_or_else(|| folder.join("target").join("hearken-qa"));
+    let out_dir = absolutize_path(&out_dir_raw)?;
     fs::create_dir_all(&out_dir)
         .map_err(|e| format!("Could not create {}: {e}", out_dir.display()))?;
     let recording_base = out_dir.join("smoke");
 
-    run_smoke_against_binary(&binary, &opts.folder, &cfg, &recording_base, opts.no_audio)
+    run_smoke_against_binary(&binary, &folder, &cfg, &recording_base, opts.no_audio)
 }
 
-fn resolve_binary(opts: &SmokeOptions, cfg: &SmokeConfig) -> Result<PathBuf, String> {
+fn absolutize_path(path: &Path) -> Result<PathBuf, String> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Ok(canon);
+    }
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .map_err(|e| format!("Could not resolve path {}: {e}", path.display()))
+    }
+}
+
+fn resolve_binary(opts: &SmokeOptions, cfg: &SmokeConfig, folder: &Path) -> Result<PathBuf, String> {
     if let Some(bin) = &opts.binary {
         return Ok(bin.clone());
     }
@@ -1540,22 +1555,22 @@ fn resolve_binary(opts: &SmokeOptions, cfg: &SmokeConfig) -> Result<PathBuf, Str
         return Ok(if p.is_absolute() {
             p
         } else {
-            opts.folder.join(p)
+            folder.join(p)
         });
     }
     let cargo_args = cfg
         .cargo_args
         .clone()
-        .unwrap_or_else(|| default_cargo_args(&opts.folder));
+        .unwrap_or_else(|| default_cargo_args(folder));
     let status = Command::new("cargo")
         .args(&cargo_args)
-        .current_dir(&opts.folder)
+        .current_dir(folder)
         .status()
         .map_err(|e| format!("Could not run cargo build for agent-server: {e}"))?;
     if !status.success() {
         return Err("cargo build for agent-server failed".to_string());
     }
-    find_built_binary(&opts.folder)
+    find_built_binary(folder)
 }
 
 fn default_cargo_args(folder: &Path) -> Vec<String> {
