@@ -1184,12 +1184,12 @@ impl Audio {
         }
         let rate = self.backend.sample_rate().unwrap_or(48_000).max(8_000) as f64;
         self.offline_frame_carry += dt * rate;
-        let wanted = self.offline_frame_carry.floor() as usize;
-        if wanted == 0 {
+        if self.offline_frame_carry < 1.0 {
             return;
         }
+        let wanted = self.offline_frame_carry.floor() as usize;
         if let Some(rendered) = self.backend.render(wanted) {
-            self.offline_frame_carry = (self.offline_frame_carry - rendered.len() as f64).max(0.0);
+            self.offline_frame_carry -= rendered.len() as f64;
         }
     }
 
