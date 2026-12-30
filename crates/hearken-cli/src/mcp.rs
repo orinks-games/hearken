@@ -61,12 +61,13 @@ const TESTS: &str = "the tests";
 /// What a `hearken play --playtest` build says before the program's path.
 pub const PLAYTEST_BUILT: &str = "Playtest build: ";
 
-const DOCS: [(&str, &str); 11] = [
+const DOCS: [(&str, &str); 12] = [
     ("readme", include_str!("../../../README.md")),
     ("ios", include_str!("../../../docs/ios.md")),
     ("l10n", include_str!("../../../docs/l10n.md")),
     ("live", include_str!("../../../docs/live.md")),
     ("online", include_str!("../../../docs/online.md")),
+    ("qa-smoke", include_str!("../../../docs/qa-smoke.md")),
     ("reports", include_str!("../../../docs/reports.md")),
     (
         "state-machines",

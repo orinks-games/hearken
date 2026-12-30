@@ -23,6 +23,7 @@ mod mcp;
 mod new;
 mod prepare;
 mod project;
+mod qa;
 mod release;
 mod rules_module;
 mod seal_key;
@@ -49,6 +50,12 @@ const USAGE: &str = "Usage: hearken new <name> [--template=menu|blank|multiplaye
                               [--groups=all|internal|NAME,...] [--locale=LOCALE]
                               [--allow-empty-internal]
        hearken sign-macos <app|zip> [--output=FILE] [--no-notarize]
+       hearken qa smoke [folder] [--config=FILE] [--binary=PATH] [--out=DIR]
+                        [--no-audio] [--check-screen-names] [--check-voiceover]
+       hearken qa screen-names [folder] [--trees=DIR,...] [--prefix-trees=DIR,...]
+                               [--shared=NAME,...] [--list]
+       hearken qa verify-recording <wav-or-log> [--min-rms=FLOAT] [--min-seconds=FLOAT]
+                                   [--min-spoken=N] [--min-channels=N] [--no-audio]
        hearken seal-key [game] [--print]
        hearken update-key [game] [--print]
        hearken update [game]
@@ -279,6 +286,7 @@ fn main() -> ExitCode {
             Ok(options) => macos_sign::run_sign_macos(&options),
             Err(err) => Err(err),
         },
+        (Some("qa"), _, _) => qa::run(&names, &flags),
         (Some("release"), 0 | 1, Ok(game)) => match release_options(&flags) {
             Some(options) => release_game(game, &options),
             None => Err(USAGE.to_string()),
