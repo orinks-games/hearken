@@ -150,9 +150,6 @@ on:
       OVERLAY_DEPLOY_KEY:
         required: false
 
-permissions:
-  contents: read
-
 env:
   CARGO_TERM_COLOR: always
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
@@ -328,8 +325,6 @@ jobs:
     needs: build
     if: inputs.publish-release && inputs.upload-artifacts
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
 
