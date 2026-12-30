@@ -101,7 +101,7 @@ on:
         required: false
         default: true
       artifact-path:
-        description: Optional newline-separated path/glob(s) to upload (defaults to `<working-directory>/dist/*.zip` and `*.tar.gz`)
+        description: Optional newline-separated path/glob(s) to upload (defaults to all top-level files in `<working-directory>/dist/`, excluding unpacked staging directories)
         type: string
         required: false
         default: ""
@@ -338,14 +338,30 @@ jobs:
             }
           }
 
-      - name: Upload platform artifacts (default archives)
+      - name: Collect top-level dist files
+        if: inputs.upload-artifacts && inputs.artifact-path == '' && (runner.os != 'macOS' || inputs.upload-macos-artifact)
+        working-directory: ${{ inputs.working-directory }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf _hearken-release-artifacts
+          mkdir -p _hearken-release-artifacts
+          found=0
+          while IFS= read -r -d '' f; do
+            cp "$f" _hearken-release-artifacts/
+            found=1
+          done < <(find dist -maxdepth 1 -type f -print0)
+          if [ "$found" -eq 0 ]; then
+            echo "::error::hearken release produced no top-level files in dist/"
+            exit 1
+          fi
+
+      - name: Upload platform artifacts (default top-level dist files)
         if: inputs.upload-artifacts && inputs.artifact-path == '' && (runner.os != 'macOS' || inputs.upload-macos-artifact)
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.artifact-prefix }}-${{ matrix.platform }}
-          path: |
-            ${{ inputs.working-directory }}/dist/*.zip
-            ${{ inputs.working-directory }}/dist/*.tar.gz
+          path: ${{ inputs.working-directory }}/_hearken-release-artifacts/*
           if-no-files-found: error
           retention-days: ${{ inputs.artifact-retention-days }}
 
