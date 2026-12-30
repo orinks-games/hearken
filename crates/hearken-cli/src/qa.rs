@@ -1694,7 +1694,8 @@ pub fn run_smoke_against_binary(
         json!({ "path": recording_base.display().to_string() }),
     )?;
 
-    let mut last_output = String::new();
+    let mut last_spoken: Vec<String> = Vec::new();
+    let mut pending_speech: Vec<String> = Vec::new();
     let mut visited_screens = BTreeSet::new();
     let mut spoken_by_screen: BTreeMap<String, usize> = BTreeMap::new();
     let mut current_screen: Option<String> = None;
@@ -1703,18 +1704,31 @@ pub fn run_smoke_against_binary(
     for (idx, step) in cfg.steps.iter().enumerate() {
         match step {
             SmokeStep::Wait { seconds } => {
-                last_output = client.call_tool("wait", json!({ "seconds": seconds }))?;
-                record_spoken(&current_screen, &last_output, &mut spoken_by_screen);
+                flush_pending_speech(&current_screen, &mut pending_speech, &mut spoken_by_screen);
+                let reply = client.call_tool("wait", json!({ "seconds": seconds }))?;
+                let spoken = extract_spoken_lines(&reply);
+                last_spoken = spoken.clone();
+                pending_speech = spoken;
             }
             SmokeStep::WaitFor { text, seconds } => {
+                flush_pending_speech(&current_screen, &mut pending_speech, &mut spoken_by_screen);
                 let mut args = json!({ "text": text });
                 if let Some(s) = seconds {
                     args["seconds"] = json!(s);
                 }
-                last_output = client.call_tool("wait_for", args)?;
-                record_spoken(&current_screen, &last_output, &mut spoken_by_screen);
+                let reply = client.call_tool("wait_for", args)?;
+                if is_not_heard_reply(&reply) {
+                    return Err(format!(
+                        "steps[{idx}]: wait_for `{text}` timed out without hearing it: {}",
+                        reply.trim()
+                    ));
+                }
+                let spoken = extract_spoken_lines(&reply);
+                last_spoken = spoken.clone();
+                pending_speech = spoken;
             }
             SmokeStep::Press { key, times, settle } => {
+                flush_pending_speech(&current_screen, &mut pending_speech, &mut spoken_by_screen);
                 let mut args = json!({ "key": key });
                 if let Some(t) = times {
                     args["times"] = json!(t);
@@ -1722,8 +1736,10 @@ pub fn run_smoke_against_binary(
                 if let Some(s) = settle {
                     args["settle"] = json!(s);
                 }
-                last_output = client.call_tool("press", args)?;
-                record_spoken(&current_screen, &last_output, &mut spoken_by_screen);
+                let reply = client.call_tool("press", args)?;
+                let spoken = extract_spoken_lines(&reply);
+                last_spoken = spoken.clone();
+                pending_speech = spoken;
             }
             SmokeStep::Pad {
                 button,
@@ -1731,6 +1747,7 @@ pub fn run_smoke_against_binary(
                 times,
                 settle,
             } => {
+                flush_pending_speech(&current_screen, &mut pending_speech, &mut spoken_by_screen);
                 let mut args = json!({ "button": button });
                 if let Some(h) = how {
                     args["how"] = json!(h);
@@ -1741,16 +1758,21 @@ pub fn run_smoke_against_binary(
                 if let Some(s) = settle {
                     args["settle"] = json!(s);
                 }
-                last_output = client.call_tool("pad", args)?;
-                record_spoken(&current_screen, &last_output, &mut spoken_by_screen);
+                let reply = client.call_tool("pad", args)?;
+                let spoken = extract_spoken_lines(&reply);
+                last_spoken = spoken.clone();
+                pending_speech = spoken;
             }
             SmokeStep::Gesture { gesture, lift } => {
+                flush_pending_speech(&current_screen, &mut pending_speech, &mut spoken_by_screen);
                 let mut args = json!({ "gesture": gesture });
                 if let Some(l) = lift {
                     args["lift"] = json!(l);
                 }
-                last_output = client.call_tool("gesture", args)?;
-                record_spoken(&current_screen, &last_output, &mut spoken_by_screen);
+                let reply = client.call_tool("gesture", args)?;
+                let spoken = extract_spoken_lines(&reply);
+                last_spoken = spoken.clone();
+                pending_speech = spoken;
             }
             SmokeStep::Lockstep { on } => {
                 let _ = client.call_tool("lockstep", json!({ "on": on }))?;
@@ -1759,13 +1781,18 @@ pub fn run_smoke_against_binary(
                 let reply = client.call_tool("screen", json!({}))?;
                 if let Some(name) = extract_screen_name(&reply) {
                     visited_screens.insert(name.clone());
-                    spoken_by_screen.entry(name.clone()).or_insert(0);
+                    let entry = spoken_by_screen.entry(name.clone()).or_insert(0);
+                    *entry += pending_speech.len();
+                    pending_speech.clear();
                     current_screen = Some(name);
                 }
             }
             SmokeStep::Listen => {
-                last_output = client.call_tool("listen", json!({}))?;
-                record_spoken(&current_screen, &last_output, &mut spoken_by_screen);
+                flush_pending_speech(&current_screen, &mut pending_speech, &mut spoken_by_screen);
+                let reply = client.call_tool("listen", json!({}))?;
+                let spoken = extract_spoken_lines(&reply);
+                last_spoken = spoken.clone();
+                pending_speech = spoken;
             }
             SmokeStep::AssertScreen {
                 equals,
@@ -1794,9 +1821,8 @@ pub fn run_smoke_against_binary(
                 if !name.is_empty() {
                     visited_screens.insert(name.clone());
                     let entry = spoken_by_screen.entry(name.clone()).or_insert(0);
-                    if !last_output.trim().is_empty() {
-                        *entry += 1;
-                    }
+                    *entry += pending_speech.len();
+                    pending_speech.clear();
                     current_screen = Some(name);
                 }
             }
@@ -1804,27 +1830,34 @@ pub fn run_smoke_against_binary(
                 contains,
                 non_empty,
             } => {
-                if last_output.trim().is_empty() {
-                    last_output = client.call_tool("listen", json!({}))?;
-                    record_spoken(&current_screen, &last_output, &mut spoken_by_screen);
+                if last_spoken.is_empty() {
+                    let reply = client.call_tool("listen", json!({}))?;
+                    let spoken = extract_spoken_lines(&reply);
+                    last_spoken = spoken.clone();
+                    if let Some(screen) = &current_screen {
+                        *spoken_by_screen.entry(screen.clone()).or_insert(0) += spoken.len();
+                    } else {
+                        pending_speech.extend(spoken);
+                    }
                 }
-                if *non_empty && last_output.trim().is_empty() {
+                let joined = last_spoken.join("\n");
+                if *non_empty && last_spoken.is_empty() {
                     return Err(format!(
-                        "steps[{idx}]: expected spoken feedback, but nothing was heard"
+                        "steps[{idx}]: expected spoken feedback, but nothing was spoken"
                     ));
                 }
                 if let Some(needle) = contains {
                     if !needle.is_empty()
-                        && !last_output.to_lowercase().contains(&needle.to_lowercase())
+                        && !joined.to_lowercase().contains(&needle.to_lowercase())
                     {
                         return Err(format!(
-                            "steps[{idx}]: expected spoken text containing `{needle}`, got `{}`",
-                            last_output.trim()
+                            "steps[{idx}]: expected spoken text containing `{needle}`, got `{joined}`"
                         ));
                     }
                 }
             }
             SmokeStep::Quit => {
+                flush_pending_speech(&current_screen, &mut pending_speech, &mut spoken_by_screen);
                 let _ = client.call_tool("record_stop", json!({}))?;
                 let _ = client.call_tool("quit_game", json!({}))?;
                 quit_called = true;
@@ -1832,6 +1865,8 @@ pub fn run_smoke_against_binary(
             }
         }
     }
+
+    flush_pending_speech(&current_screen, &mut pending_speech, &mut spoken_by_screen);
 
     if !quit_called {
         let _ = client.call_tool("record_stop", json!({}))?;
@@ -1866,17 +1901,49 @@ pub fn run_smoke_against_binary(
     Ok(())
 }
 
-fn record_spoken(
+fn flush_pending_speech(
     current_screen: &Option<String>,
-    output: &str,
+    pending_speech: &mut Vec<String>,
     spoken_by_screen: &mut BTreeMap<String, usize>,
 ) {
-    if output.trim().is_empty() {
+    if pending_speech.is_empty() {
         return;
     }
     if let Some(screen) = current_screen {
-        *spoken_by_screen.entry(screen.clone()).or_insert(0) += 1;
+        *spoken_by_screen.entry(screen.clone()).or_insert(0) += pending_speech.len();
     }
+    pending_speech.clear();
+}
+
+fn is_not_heard_reply(reply: &str) -> bool {
+    reply
+        .lines()
+        .any(|line| line.trim().starts_with("(not heard:"))
+}
+
+fn extract_spoken_lines(reply: &str) -> Vec<String> {
+    let mut spoken = Vec::new();
+    for line in reply.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed == "(silence)"
+            || trimmed.starts_with("(not heard:")
+            || trimmed.starts_with("[sound")
+            || trimmed.starts_with("sound:")
+            || trimmed.starts_with("(sound:")
+        {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("said:") {
+            let text = rest.trim();
+            if !text.is_empty() {
+                spoken.push(text.to_string());
+            }
+        } else {
+            spoken.push(trimmed.to_string());
+        }
+    }
+    spoken
 }
 
 #[cfg(test)]
