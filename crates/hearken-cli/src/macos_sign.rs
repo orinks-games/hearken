@@ -464,17 +464,34 @@ pub fn run_sign_macos(options: &SignMacosOptions) -> Result<(), String> {
                 }
             }
             let dest = options.output.as_deref().unwrap_or(&options.target);
-            if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("Could not create folder {}: {e}", parent.display()))?;
-            }
-            let staged_zip = scratch.path().join("signed.zip");
-            run(Command::new("ditto")
+            let dest_parent = dest
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            std::fs::create_dir_all(dest_parent)
+                .map_err(|e| format!("Could not create folder {}: {e}", dest_parent.display()))?;
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let file_name = dest
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("signed.zip");
+            let staged_zip =
+                dest_parent.join(format!(".{file_name}.{}-{nanos}.tmp", std::process::id()));
+            if let Err(err) = run(Command::new("ditto")
                 .args(["-c", "-k"])
                 .arg(&unpacked)
-                .arg(&staged_zip))?;
-            std::fs::copy(&staged_zip, dest)
-                .map_err(|e| format!("Could not write {}: {e}", dest.display()))?;
+                .arg(&staged_zip))
+            {
+                let _ = std::fs::remove_file(&staged_zip);
+                return Err(err);
+            }
+            if let Err(e) = std::fs::rename(&staged_zip, dest) {
+                let _ = std::fs::remove_file(&staged_zip);
+                return Err(format!("Could not write {}: {e}", dest.display()));
+            }
             println!("Wrote {}.", dest.display());
             Ok(())
         }
