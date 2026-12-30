@@ -452,9 +452,16 @@ impl AgentServer {
         events: &mut Vec<InputEvent>,
         dt: f64,
     ) -> f64 {
-        self.wall += dt;
+        let offline = app.ctx.audio.is_offline();
+        if !offline {
+            self.wall += dt;
+        }
         let from_window = events.len();
         let working = self.step(app, events, dt);
+        let game_dt = if self.lockstep && !working { 0.0 } else { dt };
+        if offline && game_dt > 0.0 {
+            self.wall += game_dt;
+        }
         if let Some(rec) = &mut self.recording {
             for (i, e) in events.iter().enumerate() {
                 rec.key(
@@ -464,11 +471,7 @@ impl AgentServer {
                 );
             }
         }
-        if self.lockstep && !working {
-            0.0
-        } else {
-            dt
-        }
+        game_dt
     }
 
     /// Works through the calls; true while one still needs game time this
