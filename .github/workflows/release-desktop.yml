@@ -344,6 +344,7 @@ jobs:
         with:
           name: ${{ inputs.artifact-prefix }}-${{ matrix.platform }}
           path: ${{ inputs.artifact-path != '' && inputs.artifact-path || format('{0}/dist/*', inputs.working-directory) }}
+          if-no-files-found: error
           retention-days: ${{ inputs.artifact-retention-days }}
 
   publish:
@@ -418,7 +419,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: ${{ steps.meta.outputs.title }}
-          files: release-files/*
+          files: release-files/**/*
           fail_on_unmatched_files: true
           body_path: notes.md
           draft: ${{ inputs.draft-release }}
@@ -430,7 +431,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: ${{ steps.meta.outputs.title }}
-          files: release-files/*
+          files: release-files/**/*
           fail_on_unmatched_files: true
           generate_release_notes: true
           draft: ${{ inputs.draft-release }}
