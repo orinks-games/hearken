@@ -64,6 +64,19 @@ impl<G: Game> RoomKind<G> {
             G::room_label(kind).unwrap_or(kind)
         }
     }
+
+    fn unavailable(&self, info: &RoomInfo) -> Option<&'static str> {
+        G::room_unavailable(&self.kind, &info.kind)
+    }
+
+    /// Check the latest room even when Play was built from an earlier poll.
+    fn open_match(&self, ctx: &mut Ctx<G>, id: &RoomId) {
+        if let Some(room) = ctx.rooms.room(id) {
+            if room.info.phase == Phase::Playing && self.unavailable(&room.info).is_none() {
+                (self.open)(ctx, id);
+            }
+        }
+    }
 }
 
 impl<G: Game> Clone for RoomKind<G> {
@@ -195,14 +208,8 @@ fn room_line<G: Game>(kind: &RoomKind<G>, info: &RoomInfo) -> String {
 /// Where a room the player just entered goes: a waiting room to its screen,
 /// a match in play to the game.
 pub fn enter_room<G: Game>(ctx: &mut Ctx<G>, kind: &RoomKind<G>, id: &RoomId) {
-    let phase = ctx.rooms.room(id).map(|r| r.info.phase);
-    match phase {
-        Some(Phase::Playing) => {
-            ctx.push(RoomScreen::new(kind.clone(), id.clone()));
-            (kind.open)(ctx, id);
-        }
-        _ => ctx.push(RoomScreen::new(kind.clone(), id.clone())),
-    }
+    ctx.push(RoomScreen::new(kind.clone(), id.clone()));
+    kind.open_match(ctx, id);
 }
 
 // -- Online play ---------------------------------------------------------------
@@ -421,6 +428,15 @@ impl<G: Game> RoomScreen<G> {
         ctx.rooms.room(&self.id).map(|r| &r.info)
     }
 
+    fn watch(&mut self, ctx: &mut Ctx<G>) {
+        if let Some(info) = self.info(ctx) {
+            let label = self.kind.label_of(&info.kind);
+            self.menu.title = format!("{label} game");
+        }
+        ctx.rooms.watch(&self.id, true);
+        self.heard = self.info(ctx).map(|i| i.phase);
+    }
+
     fn site(ctx: &Ctx<G>) -> String {
         ctx.online.site().to_string()
     }
@@ -477,11 +493,7 @@ impl<G: Game> Menu for RoomScreen<G> {
     }
 
     fn enter(&mut self, ctx: &mut Ctx<G>) {
-        if let Some(info) = self.info(ctx) {
-            self.menu.title = format!("{} game", self.kind.label_of(&info.kind));
-        }
-        ctx.rooms.watch(&self.id, true);
-        self.heard = self.info(ctx).map(|i| i.phase);
+        self.watch(ctx);
         crate::menu::menu_enter(self, ctx);
     }
 
@@ -490,11 +502,7 @@ impl<G: Game> Menu for RoomScreen<G> {
     }
 
     fn resume(&mut self, ctx: &mut Ctx<G>) {
-        if let Some(info) = self.info(ctx) {
-            self.menu.title = format!("{} game", self.kind.label_of(&info.kind));
-        }
-        ctx.rooms.watch(&self.id, true);
-        self.heard = self.info(ctx).map(|i| i.phase);
+        self.watch(ctx);
         self.refresh(ctx, true);
         self.announce(ctx);
     }
@@ -504,8 +512,16 @@ impl<G: Game> Menu for RoomScreen<G> {
             return vec![MenuItem::inert("This game is gone.")];
         };
         let mut items = Vec::new();
-        match info.phase {
-            Phase::Waiting => {
+        match (info.phase, self.kind.unavailable(&info)) {
+            (Phase::Waiting | Phase::Playing, Some(reason)) => {
+                items.push(
+                    MenuItem::new(reason, move |_: &mut Self, ctx: &mut Ctx<G>| {
+                        ctx.say(reason)
+                    })
+                    .select_sound(None),
+                );
+            }
+            (Phase::Waiting, _) => {
                 let code = Self::code_line(&info);
                 items.push(
                     MenuItem::new(code.clone(), move |_: &mut Self, ctx: &mut Ctx<G>| {
@@ -553,7 +569,7 @@ impl<G: Game> Menu for RoomScreen<G> {
                     )));
                 }
             }
-            Phase::Playing => {
+            (Phase::Playing, _) => {
                 items.push(MenuItem::inert(format!("Players: {}", players_line(&info))));
                 let standing = info
                     .you()
@@ -563,14 +579,13 @@ impl<G: Game> Menu for RoomScreen<G> {
                     MenuItem::new(
                         format!("Play: {standing}"),
                         |s: &mut Self, ctx: &mut Ctx<G>| {
-                            let open = s.kind.open.clone();
-                            open(ctx, &s.id);
+                            s.kind.open_match(ctx, &s.id);
                         },
                     )
                     .help("Go to the match."),
                 );
             }
-            Phase::Open => {
+            (Phase::Open, _) => {
                 let here = info.members.iter().filter(|m| m.here).count();
                 items.push(MenuItem::inert(format!(
                     "Players: {}{}",
@@ -582,7 +597,7 @@ impl<G: Game> Menu for RoomScreen<G> {
                     }
                 )));
             }
-            phase => {
+            (phase, _) => {
                 let standing = info.you().and_then(|s| info.summary_for(s)).map_or_else(
                     || format!("This game is {}.", phase.spoken()),
                     |s| format!("Over: {s}."),
@@ -739,10 +754,15 @@ impl<G: Game> Menu for RoomScreen<G> {
                     for line in lines.drain(..) {
                         ctx.say(line);
                     }
-                    ctx.say("The game starts.");
                     self.refresh(ctx, true);
-                    let open = self.kind.open.clone();
-                    open(ctx, &self.id);
+                    if let Some(reason) =
+                        self.info(ctx).and_then(|info| self.kind.unavailable(info))
+                    {
+                        ctx.say(reason);
+                    } else {
+                        ctx.say("The game starts.");
+                        self.kind.open_match(ctx, &self.id);
+                    }
                     return;
                 }
                 Some(Phase::Finished) => lines.push("The game is over.".to_string()),
@@ -1000,6 +1020,14 @@ mod tests {
         type Settings = ();
         type Action = NoAction;
         type Category = NoCategory;
+
+        fn room_label(kind: &str) -> Option<&'static str> {
+            (kind == "other").then_some("Other")
+        }
+
+        fn room_unavailable(menu: &str, kind: &str) -> Option<&'static str> {
+            (menu != kind).then_some("Choose the matching game.")
+        }
 
         fn online() -> Option<OnlineConfig> {
             Some(
@@ -1307,6 +1335,60 @@ mod tests {
         r["members"][0]["handle"] = json!("aaaaaaaaaaaaaaaa");
         r["members"][1]["handle"] = json!("bbbbbbbbbbbbbbbb");
         r
+    }
+
+    #[test]
+    fn a_foreign_match_keeps_its_room_controls_without_opening_the_wrong_game() {
+        let mut h = Headless::<Demo>::new((), Blank);
+        let id = RoomId(ID.into());
+        let mut info = playing_room();
+        info["kind"] = json!("other");
+        h.app.ctx.rooms.adopt(serde_json::from_value(info).unwrap());
+        enter_room(&mut h.app.ctx, &kind(), &id);
+        h.frame(0.0);
+        assert_eq!(h.app.top_name(), "room");
+        assert!(h.spoken().iter().any(|s| s == "Other game."));
+        assert!(h
+            .spoken()
+            .iter()
+            .any(|s| s.contains("Choose the matching game.")));
+        let lines = h.app.top_lines();
+        assert!(lines.iter().any(|s| s.contains("Leave the match")));
+        assert!(!lines.iter().any(|s| s.contains("Play:")));
+        h.clear();
+        press(&mut h, Key::Return);
+        assert!(h.spoken().iter().any(|s| s == "Choose the matching game."));
+        press(&mut h, Key::Escape);
+        assert_eq!(h.app.top_name(), "blank");
+        assert!(h.app.ctx.rooms.room(&id).is_some());
+    }
+
+    #[test]
+    fn an_unknown_kind_cannot_start_or_auto_open_when_the_host_starts() {
+        let mut h = Headless::<Demo>::new((), Blank);
+        let id = RoomId(ID.into());
+        let mut info = room("waiting", 1, &[(0, "Ada"), (1, "Bo")], 0);
+        info["kind"] = json!("future");
+        h.app.ctx.rooms.adopt(serde_json::from_value(info).unwrap());
+        enter_room(&mut h.app.ctx, &kind(), &id);
+        h.frame(0.0);
+        assert!(h.spoken().iter().any(|s| s == "future game."));
+        assert!(!h
+            .app
+            .top_lines()
+            .iter()
+            .any(|s| s.contains("Start the game")));
+        h.clear();
+        let mut info = playing_room();
+        info["kind"] = json!("future");
+        h.app.ctx.rooms.adopt(serde_json::from_value(info).unwrap());
+        h.frame(0.016);
+        assert_eq!(h.app.top_name(), "room");
+        assert!(h
+            .spoken()
+            .iter()
+            .any(|s| s.contains("Choose the matching game.")));
+        assert!(!h.spoken().iter().any(|s| s.contains("Playing ")));
     }
 
     fn bo_says(seq: u64, text: &str) -> serde_json::Value {
