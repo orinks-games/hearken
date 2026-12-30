@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use hearken_audio::{Audio, MemoryClips, Recorder, RecordingBackend};
-use hearken_speech::{CaptureSpeech, SharedCapture};
+use hearken_speech::{CaptureSpeech, SharedCapture, SpokenEntry};
 
 use crate::app::App;
 use crate::controller::fakes::{FakePad, MotorCall};
@@ -15,8 +15,12 @@ use crate::game::Game;
 use crate::input::{InputEvent, Key};
 use crate::paths::Paths;
 use crate::settings::Settings;
+use crate::speech_delivery::SayEvent;
 use crate::state::State;
 use crate::touch::{Gesture, Recognizer};
+
+/// The engine's default global silence key.
+pub const DEFAULT_SILENCE_KEY: Key = Key::F2;
 
 pub struct Headless<G: Game> {
     pub app: App<G>,
@@ -188,9 +192,36 @@ impl<G: Game> Headless<G> {
         self.app.step(events, dt);
     }
 
+    /// The top screen's [`State::name`].
+    pub fn screen(&self) -> &'static str {
+        self.app.top_name()
+    }
+
     /// Main-channel lines spoken since the last `clear`.
     pub fn spoken(&self) -> Vec<String> {
         self.speech.borrow().main_lines()
+    }
+
+    /// Event-channel lines spoken since the last `clear`.
+    pub fn spoken_events(&self) -> Vec<String> {
+        self.speech.borrow().event_lines()
+    }
+
+    /// Every utterance recorded across both main and event channels since the
+    /// last `clear`.
+    pub fn all_spoken(&self) -> Vec<SpokenEntry> {
+        self.speech.borrow().entries().to_vec()
+    }
+
+    /// How many times `stop_speech` (both channels) fired since the last
+    /// `clear`.
+    pub fn speech_stops(&self) -> u32 {
+        self.speech.borrow().stop_calls()
+    }
+
+    /// Whether gameplay speech ducking is currently engaged.
+    pub fn speech_ducked(&self) -> bool {
+        self.app.ctx.speech_ducked()
     }
 
     /// Forgets what was spoken, played and changed so far.
@@ -198,5 +229,150 @@ impl<G: Game> Headless<G> {
         self.speech.borrow_mut().clear();
         self.sounds.clear();
         self.changes_seen = self.app.ctx.changed;
+    }
+
+    /// Asserts that the default global silence key ([`DEFAULT_SILENCE_KEY`],
+    /// `F2`) flushes active speech without speaking a stray line, changing
+    /// screens, or leaving speech ducking stuck on.
+    pub fn assert_silence_key(&mut self) {
+        self.assert_silence_key_with(DEFAULT_SILENCE_KEY);
+    }
+
+    /// Asserts that `key` silences active speech on the current screen:
+    ///
+    /// - calls `stop` (or both `stop_main` and `stop_event`) on the speech sink,
+    /// - emits no stray spoken line,
+    /// - keeps the current top screen unchanged, and
+    /// - lifts any active speech duck.
+    pub fn assert_silence_key_with(&mut self, key: Key) {
+        let before_screen = self.screen();
+        let prev_duck = self.app.ctx.settings.audio.duck_for_speech;
+        self.app.ctx.settings.audio.duck_for_speech = true;
+        self.app.ctx.say("contract silence main probe");
+        self.app
+            .ctx
+            .say_event_with("contract silence event probe", SayEvent::new().force());
+        self.clear();
+
+        self.press(key);
+
+        let (stops, stop_main, stop_event, stray) = {
+            let s = self.speech.borrow();
+            (
+                s.stop_calls(),
+                s.stop_main_calls(),
+                s.stop_event_calls(),
+                s.entries().to_vec(),
+            )
+        };
+        self.app.ctx.settings.audio.duck_for_speech = prev_duck;
+
+        let silenced = stops >= 1 || (stop_main >= 1 && stop_event >= 1);
+        assert!(
+            silenced,
+            "pressing silence key {key:?} on screen `{before_screen}` did not silence speech \
+             (stop={stops}, stop_main={stop_main}, stop_event={stop_event})"
+        );
+        assert!(
+            stray.is_empty(),
+            "pressing silence key {key:?} on screen `{before_screen}` spoke unexpectedly: {stray:?}"
+        );
+        assert_eq!(
+            self.screen(),
+            before_screen,
+            "pressing silence key {key:?} changed screens from `{before_screen}` to `{}`",
+            self.screen()
+        );
+        assert!(
+            !self.speech_ducked(),
+            "pressing silence key {key:?} on screen `{before_screen}` left speech ducking engaged"
+        );
+    }
+
+    /// Runs `trigger`, asserting that a screen transition occurred and the
+    /// newly active screen spoke at least one non-empty line on `enter`
+    /// (catching swallowed or silent `enter` announcements).
+    pub fn assert_transition_speaks(&mut self, trigger: impl FnOnce(&mut Self)) -> Vec<String> {
+        let before = self.screen();
+        self.clear();
+        trigger(self);
+        let after = self.screen();
+        let screen_changes = self.screens();
+        assert!(
+            after != before || !screen_changes.is_empty(),
+            "expected a screen transition from `{before}`, but stayed on `{after}` with no stack change"
+        );
+        let lines = self.spoken();
+        assert!(
+            lines.iter().any(|line| !line.trim().is_empty()),
+            "screen transition `{before}` -> `{after}` spoke no main-channel lines"
+        );
+        lines
+    }
+
+    /// Verifies the gameplay event-speech routing contract on the current
+    /// screen using [`DEFAULT_SILENCE_KEY`] (`F2`). See
+    /// [`Headless::assert_event_speech_routing_with`].
+    pub fn assert_event_speech_routing(&mut self) {
+        self.assert_event_speech_routing_with(DEFAULT_SILENCE_KEY);
+    }
+
+    /// Verifies the gameplay event-speech routing contract on the current
+    /// screen:
+    ///
+    /// - main-channel speech and event-channel speech stay isolated on their
+    ///   own channels when a separate event voice is bound (no collision or
+    ///   menu flush),
+    /// - gameplay event speech engages speech ducking when enabled, and
+    /// - pressing `silence_key` flushes active speech and lifts the duck.
+    pub fn assert_event_speech_routing_with(&mut self, silence_key: Key) {
+        let prev_duck = self.app.ctx.settings.audio.duck_for_speech;
+        self.app.ctx.settings.audio.duck_for_speech = true;
+        self.clear();
+
+        let main_probe = "contract main routing probe";
+        let event_probe = "contract event routing probe";
+        self.app.ctx.say(main_probe);
+        self.app
+            .ctx
+            .say_event_with(event_probe, SayEvent::new().force());
+
+        let main_lines = self.spoken();
+        let event_lines = self.spoken_events();
+        assert!(
+            main_lines.iter().any(|l| l == main_probe),
+            "main-channel speech probe missing from main lines: {main_lines:?}"
+        );
+        assert!(
+            event_lines.iter().any(|l| l == event_probe),
+            "event-channel speech probe missing from event lines: {event_lines:?}"
+        );
+        assert!(
+            !main_lines.iter().any(|l| l == event_probe),
+            "event-channel speech leaked onto main channel: {main_lines:?}"
+        );
+        assert!(
+            self.speech_ducked(),
+            "gameplay event speech did not engage speech ducking"
+        );
+
+        self.clear();
+        self.press(silence_key);
+        let (stops, stop_main, stop_event) = {
+            let s = self.speech.borrow();
+            (s.stop_calls(), s.stop_main_calls(), s.stop_event_calls())
+        };
+        let ducked_after = self.speech_ducked();
+        self.app.ctx.settings.audio.duck_for_speech = prev_duck;
+
+        assert!(
+            stops >= 1 || (stop_main >= 1 && stop_event >= 1),
+            "silence key {silence_key:?} did not flush event speech \
+             (stop={stops}, stop_main={stop_main}, stop_event={stop_event})"
+        );
+        assert!(
+            !ducked_after,
+            "silence key {silence_key:?} did not lift speech ducking"
+        );
     }
 }
