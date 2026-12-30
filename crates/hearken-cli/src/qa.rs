@@ -10,7 +10,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -1351,10 +1353,13 @@ pub fn check_voiceover_status() -> Result<String, String> {
 // Smoke runner over `--agent-server` JSON-RPC 2.0 stdio
 // ---------------------------------------------------------------------------
 
+const AGENT_INIT_TIMEOUT: Duration = Duration::from_secs(60);
+const AGENT_CALL_TIMEOUT: Duration = Duration::from_secs(330);
+
 struct AgentClient {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    lines: Receiver<Result<Option<String>, String>>,
     next_id: u64,
 }
 
@@ -1380,14 +1385,44 @@ impl AgentClient {
             .stdout
             .take()
             .ok_or_else(|| "Could not open stdout from agent server".to_string())?;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        let _ = tx.send(Ok(None));
+                        break;
+                    }
+                    Ok(_) => {
+                        if tx.send(Ok(Some(line))).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string()));
+                        break;
+                    }
+                }
+            }
+        });
         let mut client = Self {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            lines: rx,
             next_id: 1,
         };
-        client.initialize()?;
+        if let Err(err) = client.initialize() {
+            client.kill();
+            return Err(err);
+        }
         Ok(client)
+    }
+
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 
     fn initialize(&mut self) -> Result<(), String> {
@@ -1398,6 +1433,7 @@ impl AgentClient {
                 "capabilities": {},
                 "clientInfo": { "name": "hearken-qa", "version": env!("CARGO_PKG_VERSION") }
             }),
+            AGENT_INIT_TIMEOUT,
         )?;
         self.notify("notifications/initialized", json!({}))
     }
@@ -1413,7 +1449,7 @@ impl AgentClient {
             .map_err(|e| format!("Could not send `{method}` to agent server: {e}"))
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    fn request(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
         let msg = json!({
@@ -1425,18 +1461,27 @@ impl AgentClient {
         writeln!(self.stdin, "{msg}")
             .and_then(|()| self.stdin.flush())
             .map_err(|e| format!("Could not send `{method}` to agent server: {e}"))?;
-        let mut line = String::new();
+        let deadline = std::time::Instant::now() + timeout;
         loop {
-            line.clear();
-            let n = self
-                .stdout
-                .read_line(&mut line)
-                .map_err(|e| format!("Could not read reply for `{method}`: {e}"))?;
-            if n == 0 {
-                return Err(format!(
-                    "Agent server closed stdout while waiting for `{method}`"
-                ));
-            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let line = match self.lines.recv_timeout(remaining) {
+                Ok(Ok(Some(line))) => line,
+                Ok(Ok(None)) => {
+                    return Err(format!(
+                        "Agent server closed stdout while waiting for `{method}`"
+                    ));
+                }
+                Ok(Err(e)) => {
+                    return Err(format!("Could not read reply for `{method}`: {e}"));
+                }
+                Err(_) => {
+                    self.kill();
+                    return Err(format!(
+                        "Agent server timed out after {}s waiting for `{method}` (is the binary built with agent-server?)",
+                        timeout.as_secs()
+                    ));
+                }
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -1460,6 +1505,7 @@ impl AgentClient {
                 "name": name,
                 "arguments": arguments,
             }),
+            AGENT_CALL_TIMEOUT,
         )?;
         let is_error = result
             .get("isError")
@@ -1546,17 +1592,17 @@ fn absolutize_path(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-fn resolve_binary(opts: &SmokeOptions, cfg: &SmokeConfig, folder: &Path) -> Result<PathBuf, String> {
+fn resolve_binary(
+    opts: &SmokeOptions,
+    cfg: &SmokeConfig,
+    folder: &Path,
+) -> Result<PathBuf, String> {
     if let Some(bin) = &opts.binary {
         return Ok(bin.clone());
     }
     if let Some(bin) = &cfg.binary {
         let p = PathBuf::from(bin);
-        return Ok(if p.is_absolute() {
-            p
-        } else {
-            folder.join(p)
-        });
+        return Ok(if p.is_absolute() { p } else { folder.join(p) });
     }
     let cargo_args = cfg
         .cargo_args
@@ -1847,8 +1893,7 @@ pub fn run_smoke_against_binary(
                     ));
                 }
                 if let Some(needle) = contains {
-                    if !needle.is_empty()
-                        && !joined.to_lowercase().contains(&needle.to_lowercase())
+                    if !needle.is_empty() && !joined.to_lowercase().contains(&needle.to_lowercase())
                     {
                         return Err(format!(
                             "steps[{idx}]: expected spoken text containing `{needle}`, got `{joined}`"
@@ -2143,5 +2188,27 @@ mod tests {
             extract_screen_name("harbor_play (phase: sailing)\n"),
             Some("harbor_play".to_string())
         );
+    }
+
+    #[test]
+    fn extract_spoken_lines_filters_silence_not_heard_and_sounds() {
+        assert!(extract_spoken_lines("(silence)\n").is_empty());
+        assert!(extract_spoken_lines("(not heard: Settings)\n").is_empty());
+        assert!(is_not_heard_reply("(not heard: Settings)\n"));
+        assert!(extract_spoken_lines("sound: click\n[sound] chime\n").is_empty());
+        assert_eq!(
+            extract_spoken_lines("(silence)\nsound: click\nsaid: Main menu\nPlay\n"),
+            vec!["Main menu".to_string(), "Play".to_string()]
+        );
+    }
+
+    #[test]
+    fn has_agent_server_feature_detects_declared_feature() {
+        assert!(has_agent_server_feature(
+            "[package]\nname = \"demo\"\n[features]\nagent-server = [\"hearken/agent-server\"]\n"
+        ));
+        assert!(!has_agent_server_feature(
+            "[package]\nname = \"demo\"\n[dependencies]\nhearken = \"0.1\"\n"
+        ));
     }
 }
