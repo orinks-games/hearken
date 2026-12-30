@@ -1638,14 +1638,15 @@ fn default_cargo_args(folder: &Path) -> Vec<String> {
 fn has_agent_server_feature(cargo_toml: &str) -> bool {
     let mut in_features = false;
     for line in cargo_toml.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_features = trimmed == "[features]";
+        let code = line.split('#').next().unwrap_or("").trim();
+        if code.starts_with('[') {
+            in_features = code == "[features]";
             continue;
         }
         if in_features {
-            if let Some((key, _)) = trimmed.split_once('=') {
-                if key.trim() == "agent-server" {
+            if let Some((key, _)) = code.split_once('=') {
+                let key = key.trim().trim_matches('"').trim_matches('\'');
+                if key == "agent-server" {
                     return true;
                 }
             }
