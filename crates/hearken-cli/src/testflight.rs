@@ -426,7 +426,10 @@ fn find_keyboard_term(text: &str) -> Option<String> {
         "cmd",
         "command key",
         "option key",
-        "escape",
+        "escape key",
+        "hit escape",
+        "tap escape",
+        "use escape",
         "esc",
         "backspace",
         "spacebar",
@@ -710,24 +713,35 @@ pub(crate) fn select_external_groups(
 // High-level orchestration
 // ---------------------------------------------------------------------------
 
+/// Parameters for distributing an already-uploaded build in App Store Connect.
+pub struct DistributionRequest<'a> {
+    pub bundle_id: &'a str,
+    pub short_version: Option<&'a str>,
+    pub build_number: &'a str,
+    pub whats_new: Option<&'a str>,
+    pub locale: &'a str,
+    pub selection: &'a GroupSelection,
+    pub wait_timeout: Duration,
+}
+
 /// Waits for `build_number` to finish processing in App Store Connect, updates
-/// its "What to Test" localization (when `whats_new` is `Some`), attaches the
-/// requested external beta groups, and submits for Beta App Review if needed.
+/// its "What to Test" localization (when `whats_new` is `Some`), attaches any
+/// manual internal groups plus the requested external beta groups, and submits
+/// for Beta App Review if needed.
 pub fn distribute_build(
     api: &Api,
-    bundle_id: &str,
-    short_version: Option<&str>,
-    build_number: &str,
-    whats_new: Option<&str>,
-    locale: &str,
-    selection: &GroupSelection,
-    wait_timeout: Duration,
+    req: &DistributionRequest<'_>,
 ) -> Result<DistributionSummary, String> {
-    let app_id = api.app_id(bundle_id)?;
-    let build_id = api.wait_for_build(&app_id, short_version, build_number, wait_timeout)?;
+    let app_id = api.app_id(req.bundle_id)?;
+    let build_id = api.wait_for_build(
+        &app_id,
+        req.short_version,
+        req.build_number,
+        req.wait_timeout,
+    )?;
 
-    let note_updated = if let Some(note) = whats_new {
-        api.set_what_to_test(&build_id, note, locale)?;
+    let note_updated = if let Some(note) = req.whats_new {
+        api.set_what_to_test(&build_id, note, req.locale)?;
         true
     } else {
         false
@@ -735,7 +749,7 @@ pub fn distribute_build(
 
     let groups_reply = api.list_beta_groups(&app_id)?;
     let manual_internal = select_manual_internal_groups(&groups_reply);
-    let chosen_external = select_external_groups(&groups_reply, selection)?;
+    let chosen_external = select_external_groups(&groups_reply, req.selection)?;
 
     let mut internal_groups = Vec::with_capacity(manual_internal.len());
     for (group_id, group_name) in &manual_internal {
@@ -835,13 +849,15 @@ pub fn run_distribute(options: &DistributeOptions) -> Result<(), String> {
 
     let summary = distribute_build(
         &api,
-        &bundle_id,
-        options.version.as_deref(),
-        &build_number,
-        note.as_deref(),
-        &locale,
-        &selection,
-        Duration::from_secs(30 * 60),
+        &DistributionRequest {
+            bundle_id: &bundle_id,
+            short_version: options.version.as_deref(),
+            build_number: &build_number,
+            whats_new: note.as_deref(),
+            locale: &locale,
+            selection: &selection,
+            wait_timeout: Duration::from_secs(30 * 60),
+        },
     )?;
     println!("{}", summary.format_line(&build_number));
     Ok(())
@@ -858,6 +874,10 @@ mod tests {
         assert_eq!(validate_what_to_test(GOOD), Vec::<String>::new());
         assert_eq!(
             validate_what_to_test("Drive to Seattle and merge onto I-5. Tap Home to end the day."),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            validate_what_to_test("Escape the dungeon through the hidden door."),
             Vec::<String>::new()
         );
     }

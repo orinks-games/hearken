@@ -259,13 +259,15 @@ pub fn release(project: &Project, options: &Options) -> Result<PathBuf, String> 
             let short_version = store_version(&project.version);
             let summary = crate::testflight::distribute_build(
                 api,
-                bundle_id,
-                Some(&short_version),
-                &build,
-                tf_note.as_deref(),
-                &tf_locale,
-                &tf_groups,
-                std::time::Duration::from_secs(30 * 60),
+                &crate::testflight::DistributionRequest {
+                    bundle_id,
+                    short_version: Some(&short_version),
+                    build_number: &build,
+                    whats_new: tf_note.as_deref(),
+                    locale: &tf_locale,
+                    selection: &tf_groups,
+                    wait_timeout: std::time::Duration::from_secs(30 * 60),
+                },
             )?;
             println!("{}", summary.format_line(&build));
         } else {
