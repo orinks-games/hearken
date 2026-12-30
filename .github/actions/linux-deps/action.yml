@@ -1,26 +1,35 @@
 name: Linux build dependencies
-description: SDL2 desktop backends, Speech Dispatcher headers and gcc 13 for Prism, and mold for CI's links.
+description: SDL2 desktop backends, ALSA headers for Hearken's sound, Speech Dispatcher headers, mold linker, and gcc 13 for Prism on Ubuntu 22.04 or 24.04.
+inputs:
+  extra-packages:
+    description: Additional apt packages to install in the same transaction.
+    required: false
+    default: ""
 runs:
   using: composite
   steps:
-    # SDL2 is compiled in (`bundled` + `static-link`), and a video or audio
-    # backend whose headers are missing here is compiled out for every
-    # player. Prism needs gcc 13's libstdc++ (linked statically by build.rs; Ubuntu 24.04 ships it)
-    # and builds its Speech Dispatcher backend only when libspeechd-dev is
-    # present.
     - shell: bash
+      env:
+        EXTRA: ${{ inputs.extra-packages }}
       run: |
+        set -euo pipefail
+        . /etc/os-release
+        if [ "${VERSION_ID:-}" = "22.04" ]; then
+          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+        fi
         sudo apt-get update
+        # shellcheck disable=SC2086
         sudo apt-get install -y --no-install-recommends \
-          cmake pkg-config gcc-13 g++-13 libspeechd-dev \
+          cmake pkg-config gcc-13 g++-13 mold libspeechd-dev \
           libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
           libxinerama-dev libxss-dev libxfixes-dev libxkbcommon-dev \
           libwayland-dev wayland-protocols libdecor-0-dev \
           libegl1-mesa-dev libgl1-mesa-dev libgles2-mesa-dev libdrm-dev libgbm-dev \
           libasound2-dev libpulse-dev libpipewire-0.3-dev \
           libdbus-1-dev libudev-dev libibus-1.0-dev \
-          mold
+          $EXTRA
         echo "CC=gcc-13" >> "$GITHUB_ENV"
         echo "CXX=g++-13" >> "$GITHUB_ENV"
         # Prism's objects carry gcc 13 link-time bytecode the system cc cannot read.
         echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=gcc-13" >> "$GITHUB_ENV"
+        echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=gcc-13" >> "$GITHUB_ENV"
