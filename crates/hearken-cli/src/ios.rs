@@ -48,6 +48,15 @@ pub struct Options {
     pub upload: bool,
     /// Install on the Simulator without starting the game.
     pub no_launch: bool,
+    /// Inline "What to Test" note for TestFlight.
+    pub whats_new: Option<String>,
+    /// Path to a UTF-8 file with the "What to Test" note for TestFlight.
+    pub whats_new_file: Option<PathBuf>,
+    /// TestFlight localization locale (defaults to `en-US`).
+    pub locale: Option<String>,
+    /// Which TestFlight groups receive the build (`all`, `internal`, or
+    /// comma-separated external group names). Defaults to `all` when uploading.
+    pub groups: Option<crate::testflight::GroupSelection>,
 }
 
 #[derive(Clone, Copy)]
@@ -129,6 +138,34 @@ pub fn release(project: &Project, options: &Options) -> Result<PathBuf, String> 
              {SIGN_IDENTITY_ENV}."
         ));
     }
+
+    // Validate the "What to Test" note before spending time building when uploading.
+    let tf_config = if options.upload {
+        let tf_groups = match &options.groups {
+            Some(sel) => sel.clone(),
+            None => match env_trimmed(crate::testflight::GROUPS_ENV) {
+                Some(raw) => crate::testflight::GroupSelection::parse(&raw)?,
+                None => crate::testflight::GroupSelection::All,
+            },
+        };
+        let tf_locale = options
+            .locale
+            .clone()
+            .or_else(|| env_trimmed(crate::testflight::LOCALE_ENV))
+            .unwrap_or_else(|| crate::testflight::DEFAULT_LOCALE.to_string());
+        let raw_note = crate::testflight::resolve_whats_new(
+            options.whats_new.as_deref(),
+            options.whats_new_file.as_deref(),
+        )?;
+        let tf_note = crate::testflight::checked_whats_new(
+            raw_note.as_deref(),
+            tf_groups.includes_external(),
+        )?;
+        Some((tf_note, tf_locale, tf_groups))
+    } else {
+        None
+    };
+
     let dist = project.dir.join("dist");
     let work = dist.join("ios-work");
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
@@ -216,9 +253,28 @@ pub fn release(project: &Project, options: &Options) -> Result<PathBuf, String> 
              tool signs it again before a device runs it. For TestFlight, pass --sign-identity."
         );
     }
-    if options.upload {
+    if let Some((tf_note, tf_locale, tf_groups)) = tf_config {
         crate::ios_signing::upload(&ipa)?;
-        println!("Uploaded to App Store Connect. TestFlight shows the build once Apple has processed it.");
+        if let Some(api) = &connect {
+            let short_version = store_version(&project.version);
+            let summary = crate::testflight::distribute_build(
+                api,
+                &crate::testflight::DistributionRequest {
+                    bundle_id,
+                    short_version: Some(&short_version),
+                    build_number: &build,
+                    whats_new: tf_note.as_deref(),
+                    locale: &tf_locale,
+                    selection: &tf_groups,
+                    wait_timeout: std::time::Duration::from_secs(30 * 60),
+                },
+            )?;
+            println!("{}", summary.format_line(&build));
+        } else {
+            println!(
+                "Uploaded to App Store Connect. TestFlight shows the build once Apple has processed it."
+            );
+        }
     }
     let _ = std::fs::remove_dir_all(&work);
     Ok(ipa)

@@ -326,8 +326,9 @@ fn next_build(builds: &[(String, String)], version: &str) -> Result<u64, String>
 }
 
 pub struct Api {
-    token: String,
-    _keys: KeyDir,
+    key_id: String,
+    issuer: String,
+    keys: KeyDir,
 }
 
 impl Api {
@@ -338,13 +339,19 @@ impl Api {
         let Some((key_id, issuer, keys)) = credentials()? else {
             return Ok(None);
         };
-        let token = make_token(&key_id, &issuer, &keys.key)?;
-        Ok(Some(Api { token, _keys: keys }))
+        // Verify the key signs cleanly up front before any build starts.
+        let _ = make_token(&key_id, &issuer, &keys.key)?;
+        Ok(Some(Api {
+            key_id,
+            issuer,
+            keys,
+        }))
     }
 
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+        let token = make_token(&self.key_id, &self.issuer, &self.keys.key)?;
         let request = ureq::request(method, &format!("{API}{path}"))
-            .set("Authorization", &format!("Bearer {}", self.token));
+            .set("Authorization", &format!("Bearer {token}"));
         let response = match body {
             Some(body) => request
                 .set("Content-Type", "application/json")
@@ -482,11 +489,11 @@ impl Api {
         std::fs::write(out, bytes).map_err(|e| format!("Could not write {}: {e}", out.display()))
     }
 
-    /// One more than the highest build number uploaded for the app.
-    pub fn next_build_number(&self, bundle_id: &str, version: &str) -> Result<String, String> {
-        let query = urlencode(&[("filter[bundleId]", bundle_id)]);
+    /// The App Store Connect record ID for `bundle_id`.
+    pub fn app_id(&self, bundle_id: &str) -> Result<String, String> {
+        let query = urlencode(&[("filter[bundleId]", bundle_id), ("limit", "10")]);
         let apps = self.call("GET", &format!("/v1/apps?{query}"), None)?;
-        let app = data(&apps)
+        data(&apps)
             .iter()
             .find(|app| app["attributes"]["bundleId"] == bundle_id)
             .map(id_of)
@@ -495,7 +502,12 @@ impl Api {
                     "App Store Connect has no app with the bundle ID {bundle_id}. Make its record \
                      at appstoreconnect.apple.com, Apps, New App."
                 ))
-            })?;
+            })
+    }
+
+    /// One more than the highest build number uploaded for the app.
+    pub fn next_build_number(&self, bundle_id: &str, version: &str) -> Result<String, String> {
+        let app = self.app_id(bundle_id)?;
         let query = urlencode(&[
             ("filter[app]", &app),
             ("include", "preReleaseVersion"),
@@ -521,6 +533,125 @@ impl Api {
             .collect();
         next_build(&builds, version).map(|n| n.to_string())
     }
+
+    /// Polls App Store Connect until `build_number` appears and finishes
+    /// processing (`VALID`), returning the build's API ID.
+    pub fn wait_for_build(
+        &self,
+        app_id: &str,
+        short_version: Option<&str>,
+        build_number: &str,
+        timeout: std::time::Duration,
+    ) -> Result<String, String> {
+        let deadline = std::time::Instant::now() + timeout;
+        let path = build_lookup_path(app_id, short_version, build_number);
+        let mut last_state = "not listed yet".to_string();
+        loop {
+            let reply = self.call("GET", &path, None)?;
+            if let Some(build) = data(&reply).first() {
+                let id = id_of(build)?;
+                let state = build["attributes"]["processingState"]
+                    .as_str()
+                    .unwrap_or("PROCESSING");
+                match state {
+                    "VALID" => return Ok(id),
+                    "FAILED" | "INVALID" => {
+                        return Err(format!(
+                            "App Store Connect rejected build {build_number} ({state}). Check the \
+                             processing email from Apple."
+                        ));
+                    }
+                    other => {
+                        if other != last_state {
+                            println!("Build {build_number} is {other} in App Store Connect...");
+                            last_state = other.to_string();
+                        }
+                    }
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "Build {build_number} did not finish processing within {} minutes (last \
+                     state: {last_state}). Re-run `hearken ios-distribute --build={build_number}` \
+                     once Apple finishes processing it.",
+                    timeout.as_secs() / 60
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_secs(15));
+        }
+    }
+
+    /// Creates or updates the build's TestFlight "What to Test" localization.
+    pub fn set_what_to_test(&self, build_id: &str, note: &str, locale: &str) -> Result<(), String> {
+        let reply = self.call(
+            "GET",
+            &format!("/v1/builds/{build_id}/betaBuildLocalizations?limit=50"),
+            None,
+        )?;
+        if let Some(loc_id) = crate::testflight::find_localization_id(&reply, locale) {
+            let body = crate::testflight::build_localization_patch_body(&loc_id, note);
+            self.call(
+                "PATCH",
+                &format!("/v1/betaBuildLocalizations/{loc_id}"),
+                Some(&body),
+            )?;
+        } else {
+            let body = crate::testflight::build_localization_create_body(build_id, locale, note);
+            self.call("POST", "/v1/betaBuildLocalizations", Some(&body))?;
+        }
+        Ok(())
+    }
+
+    /// Lists all TestFlight beta groups for `app_id`.
+    pub fn list_beta_groups(&self, app_id: &str) -> Result<Value, String> {
+        self.call(
+            "GET",
+            &format!("/v1/apps/{app_id}/betaGroups?limit=200"),
+            None,
+        )
+    }
+
+    /// Attaches `build_id` to a TestFlight beta group.
+    pub fn add_build_to_beta_group(&self, group_id: &str, build_id: &str) -> Result<(), String> {
+        let body = crate::testflight::beta_group_builds_body(build_id);
+        self.call(
+            "POST",
+            &format!("/v1/betaGroups/{group_id}/relationships/builds"),
+            Some(&body),
+        )?;
+        Ok(())
+    }
+
+    /// True if `build_id` already has a Beta App Review submission.
+    pub fn beta_review_submitted(&self, build_id: &str) -> Result<bool, String> {
+        let path = format!("/v1/builds/{build_id}/betaAppReviewSubmission");
+        match self.call("GET", &path, None) {
+            Ok(reply) => Ok(!reply["data"].is_null()),
+            Err(err) if err.contains("HTTP 404") => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Submits `build_id` for Beta App Review (required for external groups).
+    pub fn submit_beta_review(&self, build_id: &str) -> Result<(), String> {
+        let body = crate::testflight::beta_review_submission_body(build_id);
+        self.call("POST", "/v1/betaAppReviewSubmissions", Some(&body))?;
+        Ok(())
+    }
+}
+
+fn build_lookup_path(app_id: &str, short_version: Option<&str>, build_number: &str) -> String {
+    let mut params = vec![
+        ("filter[app]", app_id),
+        ("filter[version]", build_number),
+        ("fields[builds]", "version,processingState"),
+        ("sort", "-uploadedDate"),
+        ("limit", "5"),
+    ];
+    if let Some(version) = short_version {
+        params.push(("filter[preReleaseVersion.version]", version));
+    }
+    format!("/v1/builds?{}", urlencode(&params))
 }
 
 /// The serial number of the certificate behind a signing identity (its
