@@ -802,10 +802,6 @@ pub fn run_distribute(options: &DistributeOptions) -> Result<(), String> {
         }
     };
 
-    if let Some(ipa) = &options.ipa {
-        ios_signing::upload(ipa)?;
-    }
-
     let build_number = options
         .build
         .clone()
@@ -832,6 +828,10 @@ pub fn run_distribute(options: &DistributeOptions) -> Result<(), String> {
         "ios-distribute needs an App Store Connect API key: set ASC_KEY_ID, ASC_ISSUER_ID and \
          ASC_KEY_P8 (or ASC_KEY_P8_BASE64 / ASC_KEY_PATH).",
     )?;
+
+    if let Some(ipa) = &options.ipa {
+        ios_signing::upload(ipa)?;
+    }
 
     let summary = distribute_build(
         &api,
