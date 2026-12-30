@@ -102,6 +102,7 @@ impl<G: Game> App<G> {
         self.ctx.speech.poll(dt);
         self.ctx.follow_voice_language();
         self.ctx.update_audio();
+        self.ctx.audio.step_offline(dt);
         self.ctx.update_soundtrack();
         self.ctx.update_duck();
 

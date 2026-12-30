@@ -327,7 +327,11 @@ impl<G: Game> Ctx<G> {
             }
             self.speech.say(&text, false);
         }
-        self.record(format!("[event] {text}"));
+        self.record_on(
+            crate::ctx::SpeechChannel::Event,
+            interrupt,
+            format!("[event] {text}"),
+        );
         self.engage_duck(Some(&text));
         if let Some(heard) = self
             .delivery
@@ -359,7 +363,11 @@ impl<G: Game> Ctx<G> {
             self.delivery.project_main(&text, false);
             self.speech.say(&text, false);
         }
-        self.record(format!("[event] {text}"));
+        self.record_on(
+            crate::ctx::SpeechChannel::Event,
+            interrupt,
+            format!("[event] {text}"),
+        );
     }
 
     /// A standing condition has cleared: its line may announce itself again.

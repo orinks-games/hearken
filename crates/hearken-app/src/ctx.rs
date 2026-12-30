@@ -22,6 +22,34 @@ use hearken_seal::Vault;
 /// reads as a transcript of the run.
 pub const TRANSCRIPT_TARGET: &str = "hearken.transcript";
 
+/// Which speech channel carried a spoken line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeechChannel {
+    Main,
+    Event,
+    Commentary,
+}
+
+impl SpeechChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpeechChannel::Main => "main",
+            SpeechChannel::Event => "event",
+            SpeechChannel::Commentary => "commentary",
+        }
+    }
+}
+
+/// Structured speech activity recorded for agent recordings and QA checks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpeechEvent {
+    Spoken {
+        channel: SpeechChannel,
+        interrupt: bool,
+    },
+    Silenced,
+}
+
 /// How many spoken lines `Ctx::transcript` keeps.
 pub const TRANSCRIPT_CAP: usize = 2000;
 
@@ -108,6 +136,10 @@ pub struct Ctx<G: Game> {
     pub transcript: Vec<String>,
     /// Lines spoken this run, counting those `transcript` has let go.
     pub said: u64,
+    /// Structured speech channel/interrupt/silence events for recordings.
+    pub(crate) speech_events: Vec<SpeechEvent>,
+    /// Speech events logged this run, counting those `speech_events` has let go.
+    pub(crate) speech_logged: u64,
     /// Lines for the player once the first screen has announced itself.
     pub notices: Vec<String>,
     /// Every state change this run, newest last, as the logs write them:
@@ -227,6 +259,8 @@ impl<G: Game> Ctx<G> {
             running: true,
             transcript: Vec::new(),
             said: 0,
+            speech_events: Vec::new(),
+            speech_logged: 0,
             notices: Vec::new(),
             changes: Vec::new(),
             changed: 0,
@@ -466,7 +500,7 @@ impl<G: Game> Ctx<G> {
             self.speech.say(&text, true);
         }
         self.delivery.project_main(&text, true);
-        self.record(text);
+        self.record_on(SpeechChannel::Main, true, text);
     }
 
     /// Runs `f` with every `say` in it queued behind what is already being
@@ -490,23 +524,37 @@ impl<G: Game> Ctx<G> {
         let interrupt = interrupt && !self.hold_interrupt;
         self.speech.say(&text, interrupt);
         self.delivery.project_main(&text, interrupt);
-        self.record(text);
+        self.record_on(SpeechChannel::Main, interrupt, text);
     }
 
     /// Writes `line` to the transcript and the session log without
     /// speaking it, for speech that reached the player another way (the
     /// commentary's voice).
     pub fn transcribe(&mut self, line: impl Into<String>) {
-        self.record(line.into());
+        self.record_on(SpeechChannel::Commentary, false, line.into());
     }
 
     pub(crate) fn record(&mut self, line: String) {
+        self.record_on(SpeechChannel::Main, true, line);
+    }
+
+    pub(crate) fn record_on(&mut self, channel: SpeechChannel, interrupt: bool, line: String) {
         log::info!(target: TRANSCRIPT_TARGET, "{line}");
         self.transcript.push(line);
         self.said += 1;
         if self.transcript.len() > TRANSCRIPT_CAP {
             let excess = self.transcript.len() - TRANSCRIPT_CAP;
             self.transcript.drain(..excess);
+        }
+        self.push_speech_event(SpeechEvent::Spoken { channel, interrupt });
+    }
+
+    pub(crate) fn push_speech_event(&mut self, ev: SpeechEvent) {
+        self.speech_events.push(ev);
+        self.speech_logged += 1;
+        if self.speech_events.len() > TRANSCRIPT_CAP {
+            let excess = self.speech_events.len() - TRANSCRIPT_CAP;
+            self.speech_events.drain(..excess);
         }
     }
 
@@ -670,6 +718,7 @@ impl<G: Game> Ctx<G> {
         self.stop_commentary();
         // Nothing is talking now, so the duck lifts on the next frame.
         self.delivery.duck_until = 0.0;
+        self.push_speech_event(SpeechEvent::Silenced);
     }
 
     /// Push the saved speech settings to the voices.

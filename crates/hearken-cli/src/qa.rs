@@ -21,6 +21,10 @@ const DEFAULT_MIN_RMS: f64 = 0.0005;
 const DEFAULT_MIN_SECONDS: f64 = 0.25;
 const DEFAULT_MIN_SPOKEN: usize = 1;
 const DEFAULT_MIN_CHANNELS: u16 = 2;
+const DEFAULT_CLIP_THRESHOLD: f64 = 0.999;
+const DEFAULT_MAX_PEAK: f64 = 1.0;
+const DEFAULT_MAX_CLIPPED_SAMPLES: usize = 32;
+const DEFAULT_SILENCE_KEY: &str = "f2";
 
 /// Options for `hearken qa smoke`.
 #[derive(Clone, Debug, PartialEq)]
@@ -44,6 +48,19 @@ pub struct ScreenNamesOptions {
     pub list: bool,
 }
 
+/// Per-window audio energy and sound-cue assertion for a recording.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowAssertion {
+    pub label: Option<String>,
+    pub start_seconds: f64,
+    pub end_seconds: f64,
+    pub min_rms: Option<f64>,
+    pub max_rms: Option<f64>,
+    pub max_peak: Option<f64>,
+    pub min_sound_cues: Option<usize>,
+    pub require_sound: Option<String>,
+}
+
 /// Options for `hearken qa verify-recording`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VerifyRecordingOptions {
@@ -52,6 +69,11 @@ pub struct VerifyRecordingOptions {
     pub min_seconds: f64,
     pub min_spoken: usize,
     pub min_channels: u16,
+    pub max_peak: Option<f64>,
+    pub max_clipped_samples: Option<usize>,
+    pub windows: Vec<WindowAssertion>,
+    pub require_silenced: bool,
+    pub silence_key: Option<String>,
     pub no_audio: bool,
 }
 
@@ -66,6 +88,11 @@ pub struct SmokeConfig {
     pub min_seconds: f64,
     pub min_spoken: usize,
     pub min_channels: u16,
+    pub max_peak: Option<f64>,
+    pub max_clipped_samples: Option<usize>,
+    pub silence_key: String,
+    pub check_silence_key: bool,
+    pub windows: Vec<WindowAssertion>,
     pub require_spoken_per_screen: bool,
     pub check_voiceover: bool,
     pub screen_names: Option<ScreenNamesConfig>,
@@ -117,6 +144,10 @@ pub enum SmokeStep {
         contains: Option<String>,
         non_empty: bool,
     },
+    AssertSilenced {
+        key: Option<String>,
+        settle: Option<f64>,
+    },
     Quit,
 }
 
@@ -131,6 +162,11 @@ impl Default for SmokeConfig {
             min_seconds: DEFAULT_MIN_SECONDS,
             min_spoken: DEFAULT_MIN_SPOKEN,
             min_channels: DEFAULT_MIN_CHANNELS,
+            max_peak: Some(DEFAULT_MAX_PEAK),
+            max_clipped_samples: Some(DEFAULT_MAX_CLIPPED_SAMPLES),
+            silence_key: DEFAULT_SILENCE_KEY.to_string(),
+            check_silence_key: false,
+            windows: Vec::new(),
             require_spoken_per_screen: true,
             check_voiceover: false,
             screen_names: None,
@@ -198,7 +234,9 @@ pub const QA_USAGE: &str = "Usage:
   hearken qa screen-names [folder] [--trees=DIR,...] [--prefix-trees=DIR,...]
                                    [--shared=NAME,...] [--list]
   hearken qa verify-recording <wav-or-log> [--min-rms=FLOAT] [--min-seconds=FLOAT]
-                                           [--min-spoken=N] [--min-channels=N] [--no-audio]";
+                                           [--min-spoken=N] [--min-channels=N]
+                                           [--max-peak=FLOAT] [--max-clipped-samples=N]
+                                           [--require-silenced] [--silence-key=KEY] [--no-audio]";
 
 fn parse_smoke_options(folder: Option<&str>, flags: &[&str]) -> Result<SmokeOptions, String> {
     let mut opts = SmokeOptions {
@@ -303,6 +341,11 @@ fn parse_verify_recording_options(
         min_seconds: DEFAULT_MIN_SECONDS,
         min_spoken: DEFAULT_MIN_SPOKEN,
         min_channels: DEFAULT_MIN_CHANNELS,
+        max_peak: Some(DEFAULT_MAX_PEAK),
+        max_clipped_samples: Some(DEFAULT_MAX_CLIPPED_SAMPLES),
+        windows: Vec::new(),
+        require_silenced: false,
+        silence_key: None,
         no_audio: false,
     };
     for &flag in flags {
@@ -322,6 +365,21 @@ fn parse_verify_recording_options(
             opts.min_channels = v
                 .parse::<u16>()
                 .map_err(|_| format!("Invalid --min-channels value: {v}"))?;
+        } else if let Some(v) = flag.strip_prefix("--max-peak=") {
+            opts.max_peak = Some(
+                v.parse::<f64>()
+                    .map_err(|_| format!("Invalid --max-peak value: {v}"))?,
+            );
+        } else if let Some(v) = flag.strip_prefix("--max-clipped-samples=") {
+            opts.max_clipped_samples = Some(
+                v.parse::<usize>()
+                    .map_err(|_| format!("Invalid --max-clipped-samples value: {v}"))?,
+            );
+        } else if flag == "--require-silenced" {
+            opts.require_silenced = true;
+        } else if let Some(v) = flag.strip_prefix("--silence-key=") {
+            opts.require_silenced = true;
+            opts.silence_key = Some(v.to_string());
         } else if flag == "--no-audio" {
             opts.no_audio = true;
         } else {
@@ -416,6 +474,54 @@ pub fn parse_smoke_config_str(raw: &str) -> Result<SmokeConfig, String> {
         cfg.min_channels =
             v.as_u64()
                 .ok_or_else(|| "`min_channels` must be an integer".to_string())? as u16;
+    }
+    if let Some(v) = obj.get("max_peak") {
+        if v.is_null() {
+            cfg.max_peak = None;
+        } else {
+            cfg.max_peak = Some(
+                v.as_f64()
+                    .ok_or_else(|| "`max_peak` must be a number or null".to_string())?,
+            );
+        }
+    }
+    if let Some(v) = obj.get("max_clipped_samples") {
+        if v.is_null() {
+            cfg.max_clipped_samples = None;
+        } else {
+            cfg.max_clipped_samples = Some(
+                v.as_u64()
+                    .ok_or_else(|| "`max_clipped_samples` must be an integer or null".to_string())?
+                    as usize,
+            );
+        }
+    }
+    let mut explicit_silence_key = false;
+    if let Some(v) = obj.get("silence_key") {
+        if !v.is_null() {
+            cfg.silence_key = v
+                .as_str()
+                .ok_or_else(|| "`silence_key` must be a string or null".to_string())?
+                .to_string();
+            explicit_silence_key = true;
+        }
+    }
+    if let Some(v) = obj.get("check_silence_key") {
+        cfg.check_silence_key = v
+            .as_bool()
+            .ok_or_else(|| "`check_silence_key` must be a boolean".to_string())?;
+    } else if explicit_silence_key {
+        cfg.check_silence_key = true;
+    }
+    if let Some(windows_val) = obj.get("windows") {
+        let arr = windows_val
+            .as_array()
+            .ok_or_else(|| "`windows` must be an array".to_string())?;
+        cfg.windows = arr
+            .iter()
+            .enumerate()
+            .map(|(i, w)| parse_window_assertion(w).map_err(|e| format!("windows[{i}]: {e}")))
+            .collect::<Result<Vec<_>, _>>()?;
     }
     if let Some(v) = obj.get("require_spoken_per_screen") {
         cfg.require_spoken_per_screen = v
@@ -561,9 +667,58 @@ fn parse_step(val: &Value) -> Result<SmokeStep, String> {
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
         }),
+        "assert_silenced" => Ok(SmokeStep::AssertSilenced {
+            key: obj
+                .get("key")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            settle: obj.get("settle").and_then(Value::as_f64),
+        }),
         "quit" => Ok(SmokeStep::Quit),
         other => Err(format!("unknown step action `{other}`")),
     }
+}
+
+fn parse_window_assertion(val: &Value) -> Result<WindowAssertion, String> {
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "window assertion must be a JSON object".to_string())?;
+    let start_seconds = obj
+        .get("start_seconds")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| "window assertion requires numeric `start_seconds`".to_string())?;
+    let end_seconds = obj
+        .get("end_seconds")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| "window assertion requires numeric `end_seconds`".to_string())?;
+    if !start_seconds.is_finite()
+        || !end_seconds.is_finite()
+        || start_seconds < 0.0
+        || end_seconds <= start_seconds
+    {
+        return Err(format!(
+            "invalid window range [{start_seconds}, {end_seconds}]"
+        ));
+    }
+    Ok(WindowAssertion {
+        label: obj
+            .get("label")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        start_seconds,
+        end_seconds,
+        min_rms: obj.get("min_rms").and_then(Value::as_f64),
+        max_rms: obj.get("max_rms").and_then(Value::as_f64),
+        max_peak: obj.get("max_peak").and_then(Value::as_f64),
+        min_sound_cues: obj
+            .get("min_sound_cues")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize),
+        require_sound: obj
+            .get("require_sound")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1077,13 +1232,31 @@ pub struct WavMetrics {
     pub duration_seconds: f64,
     pub rms: f64,
     pub peak: f64,
+    pub clipped_samples: usize,
+    pub non_finite_samples: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowWavMetrics {
+    pub rms: f64,
+    pub peak: f64,
+    pub sample_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct LogMetrics {
     pub spoken_lines: usize,
     pub sound_cues: usize,
     pub total_events: usize,
+    pub speech_main: usize,
+    pub speech_event: usize,
+    pub speech_commentary: usize,
+    pub speech_interrupts: usize,
+    pub speech_queued: usize,
+    pub speech_silenced: usize,
+    pub sound_events: Vec<(f64, String)>,
+    pub key_down_events: Vec<(usize, f64, String)>,
+    pub silenced_times: Vec<(usize, f64)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1109,10 +1282,49 @@ pub fn verify_recording(opts: &VerifyRecordingOptions) -> Result<RecordingReport
         ));
     }
 
-    let wav = if opts.no_audio {
-        None
+    if opts.require_silenced {
+        if log_metrics.speech_silenced == 0 {
+            return Err(format!(
+                "{}: expected speech silence event (`speech: silenced`), found none",
+                log_path.display()
+            ));
+        }
+        if let Some(key) = &opts.silence_key {
+            let wanted = key.to_lowercase();
+            let presses: Vec<(usize, f64)> = log_metrics
+                .key_down_events
+                .iter()
+                .filter(|(_, _, k)| k.to_lowercase() == wanted)
+                .map(|(idx, t, _)| (*idx, *t))
+                .collect();
+            if presses.is_empty() {
+                return Err(format!(
+                    "{}: silence key `{key}` was never pressed in the recording log",
+                    log_path.display()
+                ));
+            }
+            const MAX_SILENCE_RESPONSE_SECONDS: f64 = 0.5;
+            let silenced_after = presses.iter().any(|&(key_idx, t_key)| {
+                log_metrics.silenced_times.iter().any(|&(sil_idx, t_sil)| {
+                    sil_idx > key_idx
+                        && t_sil + 1e-6 >= t_key
+                        && t_sil <= t_key + MAX_SILENCE_RESPONSE_SECONDS
+                })
+            });
+            if !silenced_after {
+                return Err(format!(
+                    "{}: silence key `{key}` pressed at {:.3}s did not trigger `speech: silenced` within {MAX_SILENCE_RESPONSE_SECONDS:.2}s",
+                    log_path.display(),
+                    presses[0].1
+                ));
+            }
+        }
+    }
+
+    let (wav, window_wavs) = if opts.no_audio {
+        (None, Vec::new())
     } else {
-        let metrics = analyze_wav(&wav_path)?;
+        let (metrics, win_metrics) = analyze_wav_with_windows(&wav_path, &opts.windows)?;
         if metrics.channels < opts.min_channels {
             return Err(format!(
                 "{}: expected at least {} audio channel(s), found {}",
@@ -1138,8 +1350,116 @@ pub fn verify_recording(opts: &VerifyRecordingOptions) -> Result<RecordingReport
                 opts.min_rms
             ));
         }
-        Some(metrics)
+        if let Some(max_peak) = opts.max_peak {
+            if metrics.peak > max_peak {
+                return Err(format!(
+                    "{}: audio peak clipped ({:.6} > max_peak {:.6})",
+                    wav_path.display(),
+                    metrics.peak,
+                    max_peak
+                ));
+            }
+        }
+        if let Some(max_clipped) = opts.max_clipped_samples {
+            if metrics.clipped_samples > max_clipped {
+                return Err(format!(
+                    "{}: audio clipped ({} sample(s) >= {:.3} > max_clipped_samples {})",
+                    wav_path.display(),
+                    metrics.clipped_samples,
+                    DEFAULT_CLIP_THRESHOLD,
+                    max_clipped
+                ));
+            }
+        }
+        (Some(metrics), win_metrics)
     };
+
+    for (idx, win) in opts.windows.iter().enumerate() {
+        let tag = win
+            .label
+            .as_deref()
+            .map(|l| format!("window `{l}`"))
+            .unwrap_or_else(|| format!("windows[{idx}]"));
+        if let Some(wm) = window_wavs.get(idx) {
+            if wm.sample_count == 0 {
+                return Err(format!(
+                    "{}: {tag} [{:.2}s..{:.2}s] contains no audio frames",
+                    wav_path.display(),
+                    win.start_seconds,
+                    win.end_seconds
+                ));
+            }
+            if let Some(min_rms) = win.min_rms {
+                if wm.rms < min_rms {
+                    return Err(format!(
+                        "{}: {tag} [{:.2}s..{:.2}s] RMS too low ({:.6} < {:.6})",
+                        wav_path.display(),
+                        win.start_seconds,
+                        win.end_seconds,
+                        wm.rms,
+                        min_rms
+                    ));
+                }
+            }
+            if let Some(max_rms) = win.max_rms {
+                if wm.rms > max_rms {
+                    return Err(format!(
+                        "{}: {tag} [{:.2}s..{:.2}s] RMS too high ({:.6} > {:.6})",
+                        wav_path.display(),
+                        win.start_seconds,
+                        win.end_seconds,
+                        wm.rms,
+                        max_rms
+                    ));
+                }
+            }
+            if let Some(max_peak) = win.max_peak {
+                if wm.peak > max_peak {
+                    return Err(format!(
+                        "{}: {tag} [{:.2}s..{:.2}s] peak too high ({:.6} > {:.6})",
+                        wav_path.display(),
+                        win.start_seconds,
+                        win.end_seconds,
+                        wm.peak,
+                        max_peak
+                    ));
+                }
+            }
+        }
+        let cues_in_window: Vec<&str> = log_metrics
+            .sound_events
+            .iter()
+            .filter(|(t, _)| *t >= win.start_seconds && *t <= win.end_seconds)
+            .map(|(_, desc)| desc.as_str())
+            .collect();
+        if let Some(min_cues) = win.min_sound_cues {
+            if cues_in_window.len() < min_cues {
+                return Err(format!(
+                    "{}: {tag} [{:.2}s..{:.2}s] expected at least {} sound cue(s), found {}",
+                    log_path.display(),
+                    win.start_seconds,
+                    win.end_seconds,
+                    min_cues,
+                    cues_in_window.len()
+                ));
+            }
+        }
+        if let Some(req) = &win.require_sound {
+            let needle = req.to_lowercase();
+            if !cues_in_window
+                .iter()
+                .any(|c| c.to_lowercase().contains(&needle))
+            {
+                return Err(format!(
+                    "{}: {tag} [{:.2}s..{:.2}s] missing required sound cue matching `{req}` (saw: {:?})",
+                    log_path.display(),
+                    win.start_seconds,
+                    win.end_seconds,
+                    cues_in_window
+                ));
+            }
+        }
+    }
 
     Ok(RecordingReport {
         wav_path: if opts.no_audio { None } else { Some(wav_path) },
@@ -1155,26 +1475,71 @@ pub fn analyze_recording_log(path: &Path) -> Result<LogMetrics, String> {
     let mut spoken_lines = 0usize;
     let mut sound_cues = 0usize;
     let mut total_events = 0usize;
+    let mut speech_main = 0usize;
+    let mut speech_event = 0usize;
+    let mut speech_commentary = 0usize;
+    let mut speech_interrupts = 0usize;
+    let mut speech_queued = 0usize;
+    let mut speech_silenced = 0usize;
+    let mut sound_events = Vec::new();
+    let mut key_down_events = Vec::new();
+    let mut silenced_times = Vec::new();
+
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         total_events += 1;
-        if let Some(rest) = trimmed.strip_prefix('[') {
-            if let Some((_, body)) = rest.split_once(']') {
-                let body = body.trim();
-                if let Some(said) = body.strip_prefix("said:") {
-                    if !said.trim().is_empty() {
-                        spoken_lines += 1;
-                    }
-                } else if body.starts_with("sound:") {
-                    sound_cues += 1;
-                }
+        let (ts, body) = if let Some(rest) = trimmed.strip_prefix('[') {
+            if let Some((t_str, body)) = rest.split_once(']') {
+                (t_str.trim().parse::<f64>().unwrap_or(0.0), body.trim())
+            } else {
+                (0.0, trimmed)
             }
-        } else if let Some(said) = trimmed.strip_prefix("said:") {
+        } else {
+            (0.0, trimmed)
+        };
+
+        if let Some(said) = body.strip_prefix("said:") {
             if !said.trim().is_empty() {
                 spoken_lines += 1;
+            }
+        } else if let Some(sound) = body.strip_prefix("sound:") {
+            sound_cues += 1;
+            sound_events.push((ts, sound.trim().to_string()));
+        } else if let Some(speech) = body.strip_prefix("speech:") {
+            let speech = speech.trim();
+            if speech == "silenced" {
+                speech_silenced += 1;
+                silenced_times.push((total_events, ts));
+            } else {
+                for tok in speech.split_whitespace() {
+                    if let Some(ch) = tok.strip_prefix("channel=") {
+                        match ch {
+                            "main" => speech_main += 1,
+                            "event" => speech_event += 1,
+                            "commentary" => speech_commentary += 1,
+                            _ => {}
+                        }
+                    } else if let Some(intr) = tok.strip_prefix("interrupt=") {
+                        if intr == "true" {
+                            speech_interrupts += 1;
+                        } else if intr == "false" {
+                            speech_queued += 1;
+                        }
+                    }
+                }
+            }
+        } else if let Some(key_rest) = body.strip_prefix("key:") {
+            let parts: Vec<&str> = key_rest.split_whitespace().collect();
+            if parts.len() >= 3 && parts[1] == "down" {
+                key_down_events.push((total_events, ts, parts[2].to_string()));
+            }
+        } else if let Some((_, key_name)) = body.split_once("key down:") {
+            let k = key_name.trim();
+            if !k.is_empty() {
+                key_down_events.push((total_events, ts, k.to_string()));
             }
         }
     }
@@ -1182,10 +1547,28 @@ pub fn analyze_recording_log(path: &Path) -> Result<LogMetrics, String> {
         spoken_lines,
         sound_cues,
         total_events,
+        speech_main,
+        speech_event,
+        speech_commentary,
+        speech_interrupts,
+        speech_queued,
+        speech_silenced,
+        sound_events,
+        key_down_events,
+        silenced_times,
     })
 }
 
+#[allow(dead_code)]
 pub fn analyze_wav(path: &Path) -> Result<WavMetrics, String> {
+    let (metrics, _) = analyze_wav_with_windows(path, &[])?;
+    Ok(metrics)
+}
+
+fn analyze_wav_with_windows(
+    path: &Path,
+    windows: &[WindowAssertion],
+) -> Result<(WavMetrics, Vec<WindowWavMetrics>), String> {
     let data =
         fs::read(path).map_err(|e| format!("Could not read WAV file {}: {e}", path.display()))?;
     if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
@@ -1237,17 +1620,59 @@ pub fn analyze_wav(path: &Path) -> Result<WavMetrics, String> {
         ));
     }
 
+    struct WinAcc {
+        start_sample: usize,
+        end_sample: usize,
+        sum_sq: f64,
+        peak: f64,
+        count: usize,
+    }
+    let ch_usize = channels as usize;
+    let sr_f = sample_rate as f64;
+    let mut win_accs: Vec<WinAcc> = windows
+        .iter()
+        .map(|w| WinAcc {
+            start_sample: ((w.start_seconds * sr_f).floor().max(0.0) as usize) * ch_usize,
+            end_sample: ((w.end_seconds * sr_f).ceil().max(0.0) as usize) * ch_usize,
+            sum_sq: 0.0,
+            peak: 0.0,
+            count: 0,
+        })
+        .collect();
+
     let mut sum_sq = 0.0f64;
     let mut peak = 0.0f64;
+    let mut clipped_samples = 0usize;
+    let mut non_finite_samples = 0usize;
     let mut sample_count = 0usize;
+
+    let mut record_sample = |s: f64| {
+        if !s.is_finite() {
+            non_finite_samples += 1;
+            sample_count += 1;
+            return;
+        }
+        let abs = s.abs();
+        sum_sq += s * s;
+        peak = peak.max(abs);
+        if abs >= DEFAULT_CLIP_THRESHOLD {
+            clipped_samples += 1;
+        }
+        for acc in &mut win_accs {
+            if sample_count >= acc.start_sample && sample_count < acc.end_sample {
+                acc.sum_sq += s * s;
+                acc.peak = acc.peak.max(abs);
+                acc.count += 1;
+            }
+        }
+        sample_count += 1;
+    };
 
     match (format_tag, bits_per_sample) {
         (1, 16) => {
             for &frame in pcm.as_chunks::<2>().0 {
                 let s = i16::from_le_bytes(frame) as f64 / 32768.0;
-                sum_sq += s * s;
-                peak = peak.max(s.abs());
-                sample_count += 1;
+                record_sample(s);
             }
         }
         (1, 24) => {
@@ -1256,19 +1681,13 @@ pub fn analyze_wav(path: &Path) -> Result<WavMetrics, String> {
                     ((frame[0] as i32) | ((frame[1] as i32) << 8) | ((frame[2] as i32) << 16)) << 8
                         >> 8;
                 let s = raw as f64 / 8_388_608.0;
-                sum_sq += s * s;
-                peak = peak.max(s.abs());
-                sample_count += 1;
+                record_sample(s);
             }
         }
         (3, 32) => {
             for &frame in pcm.as_chunks::<4>().0 {
                 let s = f32::from_le_bytes(frame) as f64;
-                if s.is_finite() {
-                    sum_sq += s * s;
-                    peak = peak.max(s.abs());
-                }
-                sample_count += 1;
+                record_sample(s);
             }
         }
         _ => {
@@ -1279,29 +1698,62 @@ pub fn analyze_wav(path: &Path) -> Result<WavMetrics, String> {
         }
     }
 
-    let total_frames = sample_count / (channels as usize);
-    let duration_seconds = total_frames as f64 / sample_rate as f64;
+    if non_finite_samples > 0 {
+        return Err(format!(
+            "{}: WAV contains {non_finite_samples} non-finite (NaN/Inf) sample(s)",
+            path.display()
+        ));
+    }
+
+    let total_frames = sample_count / ch_usize;
+    let duration_seconds = total_frames as f64 / sr_f;
     let rms = if sample_count > 0 {
         (sum_sq / sample_count as f64).sqrt()
     } else {
         0.0
     };
 
-    Ok(WavMetrics {
-        channels,
-        sample_rate,
-        bits_per_sample,
-        duration_seconds,
-        rms,
-        peak,
-    })
+    let win_out = win_accs
+        .into_iter()
+        .map(|a| WindowWavMetrics {
+            rms: if a.count > 0 {
+                (a.sum_sq / a.count as f64).sqrt()
+            } else {
+                0.0
+            },
+            peak: a.peak,
+            sample_count: a.count,
+        })
+        .collect();
+
+    Ok((
+        WavMetrics {
+            channels,
+            sample_rate,
+            bits_per_sample,
+            duration_seconds,
+            rms,
+            peak,
+            clipped_samples,
+            non_finite_samples,
+        },
+        win_out,
+    ))
 }
 
 fn print_recording_report(report: &RecordingReport) {
     println!("Recording log: {}", report.log_path.display());
     println!(
-        "  Spoken lines: {}, sound cues: {}, total events: {}",
-        report.log.spoken_lines, report.log.sound_cues, report.log.total_events
+        "  Spoken lines: {}, sound cues: {}, total events: {} (speech channels: main={}, event={}, commentary={}; interrupts={}, queued={}, silenced={})",
+        report.log.spoken_lines,
+        report.log.sound_cues,
+        report.log.total_events,
+        report.log.speech_main,
+        report.log.speech_event,
+        report.log.speech_commentary,
+        report.log.speech_interrupts,
+        report.log.speech_queued,
+        report.log.speech_silenced
     );
     if let (Some(wav_path), Some(wav)) = (&report.wav_path, &report.wav) {
         let rms_db = if wav.rms > 0.0 {
@@ -1316,16 +1768,17 @@ fn print_recording_report(report: &RecordingReport) {
         };
         println!("Audio WAV: {}", wav_path.display());
         println!(
-            "  {} ch, {} Hz, {}-bit, {:.2}s, RMS {:.1} dBFS, peak {:.1} dBFS",
+            "  {} ch, {} Hz, {}-bit, {:.2}s, RMS {:.1} dBFS, peak {:.1} dBFS, clipped samples: {}",
             wav.channels,
             wav.sample_rate,
             wav.bits_per_sample,
             wav.duration_seconds,
             rms_db,
-            peak_db
+            peak_db,
+            wav.clipped_samples
         );
         println!(
-            "  Note: WAV metrics only confirm non-silent stereo capture; review the WAV file by ear before shipping audio changes."
+            "  Note: WAV metrics only confirm non-silent, non-clipping stereo capture; review the WAV file by ear before shipping audio changes."
         );
     }
 }
@@ -1656,19 +2109,34 @@ fn has_agent_server_feature(cargo_toml: &str) -> bool {
 }
 
 fn find_built_binary(folder: &Path) -> Result<PathBuf, String> {
-    let profile_dir = folder.join("target").join("debug");
     let cargo_toml = folder.join("Cargo.toml");
     let text = fs::read_to_string(&cargo_toml)
         .map_err(|e| format!("Could not read {}: {e}", cargo_toml.display()))?;
-    if let Some(pkg) = parse_package_name(&text) {
-        let candidate = profile_dir.join(format!("{pkg}{}", std::env::consts::EXE_SUFFIX));
-        if candidate.is_file() {
-            return Ok(candidate);
+    let bin_name =
+        parse_package_name(&text).map(|pkg| format!("{pkg}{}", std::env::consts::EXE_SUFFIX));
+    if let Some(bin_name) = bin_name {
+        if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
+            let target_path = PathBuf::from(target_dir);
+            let resolved = if target_path.is_absolute() {
+                target_path
+            } else {
+                folder.join(target_path)
+            };
+            let candidate = resolved.join("debug").join(&bin_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+        for dir in folder.ancestors() {
+            let candidate = dir.join("target").join("debug").join(&bin_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
         }
     }
     Err(format!(
-        "Could not locate built game binary in {}; pass --binary=PATH or set `binary` in {DEFAULT_CONFIG_FILE}.",
-        profile_dir.display()
+        "Could not locate built game binary for {}; pass --binary=PATH or set `binary` in {DEFAULT_CONFIG_FILE}.",
+        folder.display()
     ))
 }
 
@@ -1747,6 +2215,7 @@ pub fn run_smoke_against_binary(
     let mut spoken_by_screen: BTreeMap<String, usize> = BTreeMap::new();
     let mut current_screen: Option<String> = None;
     let mut quit_called = false;
+    let mut silence_checked_key: Option<String> = None;
 
     for (idx, step) in cfg.steps.iter().enumerate() {
         match step {
@@ -1902,8 +2371,21 @@ pub fn run_smoke_against_binary(
                     }
                 }
             }
+            SmokeStep::AssertSilenced { key, settle } => {
+                flush_pending_speech(&current_screen, &mut pending_speech, &mut spoken_by_screen);
+                let chosen = key.clone().unwrap_or_else(|| cfg.silence_key.clone());
+                let mut args = json!({ "key": chosen });
+                args["settle"] = json!(settle.unwrap_or(0.2));
+                let _ = client.call_tool("press", args)?;
+                silence_checked_key = Some(chosen);
+            }
             SmokeStep::Quit => {
                 flush_pending_speech(&current_screen, &mut pending_speech, &mut spoken_by_screen);
+                if cfg.check_silence_key && silence_checked_key.is_none() {
+                    let chosen = cfg.silence_key.clone();
+                    let _ = client.call_tool("press", json!({ "key": chosen, "settle": 0.2 }))?;
+                    silence_checked_key = Some(chosen);
+                }
                 let _ = client.call_tool("record_stop", json!({}))?;
                 let _ = client.call_tool("quit_game", json!({}))?;
                 quit_called = true;
@@ -1915,6 +2397,11 @@ pub fn run_smoke_against_binary(
     flush_pending_speech(&current_screen, &mut pending_speech, &mut spoken_by_screen);
 
     if !quit_called {
+        if cfg.check_silence_key && silence_checked_key.is_none() {
+            let chosen = cfg.silence_key.clone();
+            let _ = client.call_tool("press", json!({ "key": chosen, "settle": 0.2 }))?;
+            silence_checked_key = Some(chosen);
+        }
         let _ = client.call_tool("record_stop", json!({}))?;
         let _ = client.call_tool("quit_game", json!({}))?;
     }
@@ -1936,6 +2423,11 @@ pub fn run_smoke_against_binary(
         min_seconds: cfg.min_seconds,
         min_spoken: cfg.min_spoken,
         min_channels: cfg.min_channels,
+        max_peak: cfg.max_peak,
+        max_clipped_samples: cfg.max_clipped_samples,
+        windows: cfg.windows.clone(),
+        require_silenced: cfg.check_silence_key || silence_checked_key.is_some(),
+        silence_key: silence_checked_key,
         no_audio: cli_no_audio || !cfg.require_audio,
     })?;
     println!(
@@ -2157,6 +2649,11 @@ mod tests {
             min_seconds: DEFAULT_MIN_SECONDS,
             min_spoken: 1,
             min_channels: 2,
+            max_peak: Some(DEFAULT_MAX_PEAK),
+            max_clipped_samples: Some(DEFAULT_MAX_CLIPPED_SAMPLES),
+            windows: Vec::new(),
+            require_silenced: false,
+            silence_key: None,
             no_audio: false,
         })
         .unwrap();
@@ -2173,10 +2670,263 @@ mod tests {
             min_seconds: DEFAULT_MIN_SECONDS,
             min_spoken: 1,
             min_channels: 2,
+            max_peak: Some(DEFAULT_MAX_PEAK),
+            max_clipped_samples: Some(DEFAULT_MAX_CLIPPED_SAMPLES),
+            windows: Vec::new(),
+            require_silenced: false,
+            silence_key: None,
             no_audio: false,
         })
         .unwrap_err();
         assert!(err.contains("silent"), "unexpected err: {err}");
+    }
+
+    fn write_test_wav_f32(path: &Path, channels: u16, sample_rate: u32, samples: &[f32]) {
+        let data_bytes = (samples.len() * 4) as u32;
+        let riff_size = 36 + data_bytes;
+        let byte_rate = sample_rate * channels as u32 * 4;
+        let block_align = channels * 4;
+        let mut f = File::create(path).unwrap();
+        f.write_all(b"RIFF").unwrap();
+        f.write_all(&riff_size.to_le_bytes()).unwrap();
+        f.write_all(b"WAVE").unwrap();
+        f.write_all(b"fmt ").unwrap();
+        f.write_all(&16u32.to_le_bytes()).unwrap();
+        f.write_all(&3u16.to_le_bytes()).unwrap();
+        f.write_all(&channels.to_le_bytes()).unwrap();
+        f.write_all(&sample_rate.to_le_bytes()).unwrap();
+        f.write_all(&byte_rate.to_le_bytes()).unwrap();
+        f.write_all(&block_align.to_le_bytes()).unwrap();
+        f.write_all(&32u16.to_le_bytes()).unwrap();
+        f.write_all(b"data").unwrap();
+        f.write_all(&data_bytes.to_le_bytes()).unwrap();
+        for s in samples {
+            f.write_all(&s.to_le_bytes()).unwrap();
+        }
+    }
+
+    #[test]
+    fn verify_recording_detects_clipping_and_non_finite_samples() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("clip");
+        let wav = base.with_extension("wav");
+        let log = base.with_extension("log");
+        fs::write(&log, "[    0.050] said: Hello\n").unwrap();
+
+        let sr = 8000u32;
+        let clipped = vec![i16::MAX; sr as usize];
+        write_test_wav(&wav, 2, sr, &clipped);
+        let err = verify_recording(&VerifyRecordingOptions {
+            target: base.clone(),
+            min_rms: DEFAULT_MIN_RMS,
+            min_seconds: DEFAULT_MIN_SECONDS,
+            min_spoken: 1,
+            min_channels: 2,
+            max_peak: Some(DEFAULT_MAX_PEAK),
+            max_clipped_samples: Some(8),
+            windows: Vec::new(),
+            require_silenced: false,
+            silence_key: None,
+            no_audio: false,
+        })
+        .unwrap_err();
+        assert!(err.contains("clipped"), "unexpected err: {err}");
+
+        let mut with_nan = vec![0.25f32; sr as usize];
+        with_nan[100] = f32::NAN;
+        write_test_wav_f32(&wav, 2, sr, &with_nan);
+        let err = analyze_wav(&wav).unwrap_err();
+        assert!(err.contains("non-finite"), "unexpected err: {err}");
+
+        let mut with_inf = vec![0.25f32; sr as usize];
+        with_inf[50] = f32::INFINITY;
+        write_test_wav_f32(&wav, 2, sr, &with_inf);
+        let err = analyze_wav(&wav).unwrap_err();
+        assert!(err.contains("non-finite"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn verify_recording_checks_windows_silence_key_and_speech_channels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("win");
+        let wav = base.with_extension("wav");
+        let log = base.with_extension("log");
+
+        let sr = 8000u32;
+        let frames = sr as usize; // 1.0s
+        let mut samples = vec![0i16; frames * 2];
+        // Energy only in [0.5s, 1.0s]
+        for i in (frames / 2)..frames {
+            let v = ((i as f64 * 440.0 * std::f64::consts::TAU / sr as f64).sin() * 8000.0) as i16;
+            samples[i * 2] = v;
+            samples[i * 2 + 1] = v;
+        }
+        write_test_wav(&wav, 2, sr, &samples);
+        fs::write(
+            &log,
+            "[    0.050] said: Title\n\
+             [    0.050] speech: channel=main interrupt=true\n\
+             [    0.400] said: [event] Beacon\n\
+             [    0.400] speech: channel=event interrupt=false\n\
+             [    0.600] sound: beacon\n\
+             [    0.700] agent key down: f2\n\
+             [    0.710] speech: silenced\n",
+        )
+        .unwrap();
+
+        let report = verify_recording(&VerifyRecordingOptions {
+            target: base.clone(),
+            min_rms: DEFAULT_MIN_RMS,
+            min_seconds: 0.5,
+            min_spoken: 2,
+            min_channels: 2,
+            max_peak: Some(0.95),
+            max_clipped_samples: Some(0),
+            windows: vec![
+                WindowAssertion {
+                    label: Some("quiet-intro".into()),
+                    start_seconds: 0.0,
+                    end_seconds: 0.4,
+                    min_rms: None,
+                    max_rms: Some(0.01),
+                    max_peak: Some(0.01),
+                    min_sound_cues: None,
+                    require_sound: None,
+                },
+                WindowAssertion {
+                    label: Some("active-play".into()),
+                    start_seconds: 0.5,
+                    end_seconds: 1.0,
+                    min_rms: Some(0.05),
+                    max_rms: None,
+                    max_peak: Some(0.95),
+                    min_sound_cues: Some(1),
+                    require_sound: Some("beacon".into()),
+                },
+            ],
+            require_silenced: true,
+            silence_key: Some("f2".into()),
+            no_audio: false,
+        })
+        .unwrap();
+        assert_eq!(report.log.speech_main, 1);
+        assert_eq!(report.log.speech_event, 1);
+        assert_eq!(report.log.speech_interrupts, 1);
+        assert_eq!(report.log.speech_queued, 1);
+        assert_eq!(report.log.speech_silenced, 1);
+
+        // Requiring a sound cue that did not occur in [0.0, 0.4] must fail.
+        let err = verify_recording(&VerifyRecordingOptions {
+            target: base.clone(),
+            min_rms: DEFAULT_MIN_RMS,
+            min_seconds: 0.5,
+            min_spoken: 1,
+            min_channels: 2,
+            max_peak: Some(0.95),
+            max_clipped_samples: Some(0),
+            windows: vec![WindowAssertion {
+                label: Some("missing-cue".into()),
+                start_seconds: 0.0,
+                end_seconds: 0.4,
+                min_rms: None,
+                max_rms: None,
+                max_peak: None,
+                min_sound_cues: None,
+                require_sound: Some("beacon".into()),
+            }],
+            require_silenced: false,
+            silence_key: None,
+            no_audio: false,
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("missing required sound cue"),
+            "unexpected err: {err}"
+        );
+
+        // A `speech: silenced` logged BEFORE the key press at the same timestamp must not pass.
+        fs::write(
+            &log,
+            "[    0.050] said: Title\n\
+             [    0.100] speech: silenced\n\
+             [    0.100] agent key down: f2\n",
+        )
+        .unwrap();
+        let err = verify_recording(&VerifyRecordingOptions {
+            target: base.clone(),
+            min_rms: DEFAULT_MIN_RMS,
+            min_seconds: 0.5,
+            min_spoken: 1,
+            min_channels: 2,
+            max_peak: Some(0.95),
+            max_clipped_samples: Some(0),
+            windows: Vec::new(),
+            require_silenced: true,
+            silence_key: Some("f2".into()),
+            no_audio: false,
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("did not trigger `speech: silenced`"),
+            "unexpected err: {err}"
+        );
+
+        // An unrelated `speech: silenced` well after the key press must not pass.
+        fs::write(
+            &log,
+            "[    0.050] said: Title\n\
+             [    0.100] agent key down: f2\n\
+             [    0.950] speech: silenced\n",
+        )
+        .unwrap();
+        let err = verify_recording(&VerifyRecordingOptions {
+            target: base,
+            min_rms: DEFAULT_MIN_RMS,
+            min_seconds: 0.5,
+            min_spoken: 1,
+            min_channels: 2,
+            max_peak: Some(0.95),
+            max_clipped_samples: Some(0),
+            windows: Vec::new(),
+            require_silenced: true,
+            silence_key: Some("f2".into()),
+            no_audio: false,
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("did not trigger `speech: silenced`"),
+            "unexpected err: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_smoke_config_parses_clipping_windows_and_silence_key() {
+        let raw = r#"{
+            "max_peak": 0.98,
+            "max_clipped_samples": 4,
+            "silence_key": "f2",
+            "windows": [
+                {
+                    "label": "practice",
+                    "start_seconds": 0.2,
+                    "end_seconds": 1.2,
+                    "min_rms": 0.005,
+                    "min_sound_cues": 1,
+                    "require_sound": "voice"
+                }
+            ],
+            "steps": [
+                { "action": "assert_silenced" },
+                { "action": "quit" }
+            ]
+        }"#;
+        let cfg = parse_smoke_config_str(raw).unwrap();
+        assert_eq!(cfg.max_peak, Some(0.98));
+        assert_eq!(cfg.max_clipped_samples, Some(4));
+        assert_eq!(cfg.silence_key, "f2");
+        assert!(cfg.check_silence_key);
+        assert_eq!(cfg.windows.len(), 1);
+        assert_eq!(cfg.windows[0].require_sound.as_deref(), Some("voice"));
     }
 
     #[test]

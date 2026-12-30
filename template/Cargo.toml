@@ -22,6 +22,8 @@ lobby = ["online"]
 # the session log, through a relay named by `HELLO_HEARKEN_REPORTS_URL`
 # (see `docs/reports.md`). Without the variable the row stays hidden.
 report = ["hearken/report"]
+# Headless MCP agent server for automated playtesting (`hearken qa smoke`).
+agent-server = ["hearken/agent-server"]
 
 [dependencies]
 # The only dependency: build.rs reads Prism's link arguments from it.

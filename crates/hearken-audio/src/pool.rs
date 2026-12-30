@@ -292,6 +292,9 @@ pub struct Audio {
     /// Seconds of frames the app has run, for [`Audio::clock_s`] on a
     /// backend with no clock of its own.
     frame_clock_s: f64,
+    /// Fractional frames carried between [`Audio::step_offline`] calls so
+    /// lockstep offline rendering never drifts against game time.
+    offline_frame_carry: f64,
 }
 
 /// A sound that started, as an agent listening to the game hears of it.
@@ -328,6 +331,7 @@ impl Audio {
             seen: Vec::new(),
             take: None,
             frame_clock_s: 0.0,
+            offline_frame_carry: 0.0,
         }
     }
 
@@ -1169,6 +1173,24 @@ impl Audio {
     /// only as frames are rendered, not on the wall clock.
     pub fn is_offline(&self) -> bool {
         self.backend.is_offline()
+    }
+
+    /// Advances an offline mixer by `dt` seconds of game time, feeding any
+    /// active WAV capture tap while draining the collector buffer. No-op on a
+    /// real-time device backend or when `dt <= 0`.
+    pub fn step_offline(&mut self, dt: f64) {
+        if !self.is_offline() || !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let rate = self.backend.sample_rate().unwrap_or(48_000).max(8_000) as f64;
+        self.offline_frame_carry += dt * rate;
+        if self.offline_frame_carry < 1.0 {
+            return;
+        }
+        let wanted = self.offline_frame_carry.floor() as usize;
+        if let Some(rendered) = self.backend.render(wanted) {
+            self.offline_frame_carry -= rendered.len() as f64;
+        }
     }
 
     /// Notes when any of `keys` starts playing, until the next call
