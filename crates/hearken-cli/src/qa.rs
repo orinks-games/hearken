@@ -57,7 +57,7 @@ pub struct VerifyRecordingOptions {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SmokeConfig {
     pub binary: Option<String>,
-    pub cargo_args: Vec<String>,
+    pub cargo_args: Option<Vec<String>>,
     pub env: BTreeMap<String, String>,
     pub require_audio: bool,
     pub min_rms: f64,
@@ -122,11 +122,7 @@ impl Default for SmokeConfig {
     fn default() -> Self {
         Self {
             binary: None,
-            cargo_args: vec![
-                "build".to_string(),
-                "--features".to_string(),
-                "agent-server".to_string(),
-            ],
+            cargo_args: None,
             env: BTreeMap::new(),
             require_audio: true,
             min_rms: DEFAULT_MIN_RMS,
@@ -368,17 +364,20 @@ pub fn parse_smoke_config_str(raw: &str) -> Result<SmokeConfig, String> {
         }
     }
     if let Some(args) = obj.get("cargo_args") {
-        let arr = args
-            .as_array()
-            .ok_or_else(|| "`cargo_args` must be an array of strings".to_string())?;
-        cfg.cargo_args = arr
-            .iter()
-            .map(|v| {
-                v.as_str()
-                    .map(ToString::to_string)
-                    .ok_or_else(|| "`cargo_args` entries must be strings".to_string())
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        if !args.is_null() {
+            let arr = args
+                .as_array()
+                .ok_or_else(|| "`cargo_args` must be an array of strings".to_string())?;
+            cfg.cargo_args = Some(
+                arr.iter()
+                    .map(|v| {
+                        v.as_str()
+                            .map(ToString::to_string)
+                            .ok_or_else(|| "`cargo_args` entries must be strings".to_string())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
+        }
     }
     if let Some(env_val) = obj.get("env") {
         let map = env_val
@@ -1544,8 +1543,12 @@ fn resolve_binary(opts: &SmokeOptions, cfg: &SmokeConfig) -> Result<PathBuf, Str
             opts.folder.join(p)
         });
     }
+    let cargo_args = cfg
+        .cargo_args
+        .clone()
+        .unwrap_or_else(|| default_cargo_args(&opts.folder));
     let status = Command::new("cargo")
-        .args(&cfg.cargo_args)
+        .args(&cargo_args)
         .current_dir(&opts.folder)
         .status()
         .map_err(|e| format!("Could not run cargo build for agent-server: {e}"))?;
@@ -1553,6 +1556,41 @@ fn resolve_binary(opts: &SmokeOptions, cfg: &SmokeConfig) -> Result<PathBuf, Str
         return Err("cargo build for agent-server failed".to_string());
     }
     find_built_binary(&opts.folder)
+}
+
+fn default_cargo_args(folder: &Path) -> Vec<String> {
+    let cargo_toml = folder.join("Cargo.toml");
+    let has_feature = fs::read_to_string(&cargo_toml)
+        .ok()
+        .is_some_and(|text| has_agent_server_feature(&text));
+    if has_feature {
+        vec![
+            "build".to_string(),
+            "--features".to_string(),
+            "agent-server".to_string(),
+        ]
+    } else {
+        vec!["build".to_string()]
+    }
+}
+
+fn has_agent_server_feature(cargo_toml: &str) -> bool {
+    let mut in_features = false;
+    for line in cargo_toml.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_features = trimmed == "[features]";
+            continue;
+        }
+        if in_features {
+            if let Some((key, _)) = trimmed.split_once('=') {
+                if key.trim() == "agent-server" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn find_built_binary(folder: &Path) -> Result<PathBuf, String> {
