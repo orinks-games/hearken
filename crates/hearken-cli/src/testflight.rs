@@ -108,6 +108,7 @@ pub struct DistributeOptions {
 pub struct DistributionSummary {
     pub build_id: String,
     pub note_updated: bool,
+    pub internal_groups: Vec<String>,
     pub external_groups: Vec<String>,
     pub review_submitted: bool,
     pub review_already_submitted: bool,
@@ -121,8 +122,14 @@ impl DistributionSummary {
             "no What to Test note set"
         };
         if self.external_groups.is_empty() {
+            if self.internal_groups.is_empty() {
+                return format!(
+                    "Build {build_number} ({note_part}): available to Internal testers only."
+                );
+            }
             return format!(
-                "Build {build_number} ({note_part}): available to Internal testers only."
+                "Build {build_number} ({note_part}): added to internal groups {} (Internal testers only).",
+                self.internal_groups.join(", ")
             );
         }
         let groups = self.external_groups.join(", ");
@@ -612,6 +619,34 @@ pub(crate) fn beta_review_submission_body(build_id: &str) -> Value {
     })
 }
 
+/// Selects `(group_id, group_name)` pairs for internal groups that do not
+/// receive builds automatically (`hasAccessToAllBuilds == false`).
+pub(crate) fn select_manual_internal_groups(reply: &Value) -> Vec<(String, String)> {
+    reply["data"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter_map(|group| {
+            let internal = group["attributes"]["isInternalGroup"]
+                .as_bool()
+                .unwrap_or(false);
+            let auto_all = group["attributes"]["hasAccessToAllBuilds"]
+                .as_bool()
+                .unwrap_or(true);
+            if !internal || auto_all {
+                return None;
+            }
+            let id = group["id"].as_str()?.to_string();
+            let name = group["attributes"]["name"].as_str()?.to_string();
+            if id.is_empty() || name.is_empty() {
+                None
+            } else {
+                Some((id, name))
+            }
+        })
+        .collect()
+}
+
 /// Selects external `(group_id, group_name)` pairs from a `/v1/apps/{id}/betaGroups`
 /// reply according to `selection`.
 pub(crate) fn select_external_groups(
@@ -699,10 +734,17 @@ pub fn distribute_build(
     };
 
     let groups_reply = api.list_beta_groups(&app_id)?;
-    let chosen = select_external_groups(&groups_reply, selection)?;
+    let manual_internal = select_manual_internal_groups(&groups_reply);
+    let chosen_external = select_external_groups(&groups_reply, selection)?;
 
-    let mut external_groups = Vec::with_capacity(chosen.len());
-    for (group_id, group_name) in &chosen {
+    let mut internal_groups = Vec::with_capacity(manual_internal.len());
+    for (group_id, group_name) in &manual_internal {
+        api.add_build_to_beta_group(group_id, &build_id)?;
+        internal_groups.push(group_name.clone());
+    }
+
+    let mut external_groups = Vec::with_capacity(chosen_external.len());
+    for (group_id, group_name) in &chosen_external {
         api.add_build_to_beta_group(group_id, &build_id)?;
         external_groups.push(group_name.clone());
     }
@@ -719,6 +761,7 @@ pub fn distribute_build(
     Ok(DistributionSummary {
         build_id,
         note_updated,
+        internal_groups,
         external_groups,
         review_submitted,
         review_already_submitted,
@@ -968,6 +1011,21 @@ mod tests {
         .is_err());
         assert!(
             select_external_groups(&reply, &GroupSelection::Named(vec!["Missing".into()])).is_err()
+        );
+    }
+
+    #[test]
+    fn select_manual_internal_groups_picks_only_non_automatic_internal_groups() {
+        let reply = json!({
+            "data": [
+                {"id": "g-auto", "attributes": {"name": "App Store Connect Users", "isInternalGroup": true, "hasAccessToAllBuilds": true}},
+                {"id": "g-manual", "attributes": {"name": "QA Team", "isInternalGroup": true, "hasAccessToAllBuilds": false}},
+                {"id": "g-ext", "attributes": {"name": "Friends", "isInternalGroup": false, "hasAccessToAllBuilds": false}},
+            ]
+        });
+        assert_eq!(
+            select_manual_internal_groups(&reply),
+            vec![("g-manual".into(), "QA Team".into())]
         );
     }
 
