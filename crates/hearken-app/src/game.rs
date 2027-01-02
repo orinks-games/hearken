@@ -131,6 +131,13 @@ pub trait Game: Sized + 'static {
         Some(crate::chat::ChatConfig::default())
     }
 
+    /// A player-facing name for another room kind reached through a shared
+    /// list or invite code. Unknown kinds keep their server name.
+    #[cfg(feature = "online")]
+    fn room_label(_kind: &str) -> Option<&'static str> {
+        None
+    }
+
     /// Chat for the screen named `top`: by default [`Game::chat`] for
     /// every screen. A collection whose games use different keys moves
     /// them here for the screens of one game.

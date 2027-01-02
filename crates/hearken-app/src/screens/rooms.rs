@@ -61,7 +61,7 @@ impl<G: Game> RoomKind<G> {
         if kind == self.kind {
             &self.label
         } else {
-            kind
+            G::room_label(kind).unwrap_or(kind)
         }
     }
 }
@@ -477,6 +477,9 @@ impl<G: Game> Menu for RoomScreen<G> {
     }
 
     fn enter(&mut self, ctx: &mut Ctx<G>) {
+        if let Some(info) = self.info(ctx) {
+            self.menu.title = format!("{} game", self.kind.label_of(&info.kind));
+        }
         ctx.rooms.watch(&self.id, true);
         self.heard = self.info(ctx).map(|i| i.phase);
         crate::menu::menu_enter(self, ctx);
@@ -487,6 +490,9 @@ impl<G: Game> Menu for RoomScreen<G> {
     }
 
     fn resume(&mut self, ctx: &mut Ctx<G>) {
+        if let Some(info) = self.info(ctx) {
+            self.menu.title = format!("{} game", self.kind.label_of(&info.kind));
+        }
         ctx.rooms.watch(&self.id, true);
         self.heard = self.info(ctx).map(|i| i.phase);
         self.refresh(ctx, true);
