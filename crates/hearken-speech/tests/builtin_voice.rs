@@ -162,3 +162,25 @@ fn enumerating_options_while_screen_reader_is_active_does_not_open_output() {
     s.say("Settings.", false);
     assert_eq!(OPENS.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn failed_lazy_open_reports_speak_error_so_event_voice_falls_back() {
+    fn fail_open() -> Arc<BuiltinEngine> {
+        BuiltinEngine::lazy_offline(|| false)
+    }
+
+    let orca = FakeVoice::new("Orca", 100, VoiceFeatures::SPEAKING);
+    let reg = WithBuiltin::with_engine(
+        Some(Box::new(FakeRegistry::new(vec![orca.clone()]))),
+        fail_open,
+    );
+    let mut s = Speech::with_registry(Box::new(reg), None);
+    s.select_event_backend(Some(BUILTIN_BACKEND));
+
+    s.say_event("Brake check ahead.", true);
+    assert_eq!(
+        orca.spoken(),
+        vec![("Brake check ahead.".to_string(), false)],
+        "event speech must fall back to the main voice when lazy open fails"
+    );
+}

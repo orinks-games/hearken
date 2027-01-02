@@ -242,9 +242,9 @@ impl BuiltinEngine {
         self.shared.output_ok.load(Ordering::Acquire)
     }
 
-    fn say(&self, text: &str, interrupt: bool) {
+    fn say(&self, text: &str, interrupt: bool) -> bool {
         if !self.ensure_started() {
-            return;
+            return false;
         }
         let generation = if interrupt {
             self.cut()
@@ -263,7 +263,9 @@ impl BuiltinEngine {
         });
         if sent != Some(true) {
             self.shared.pending.fetch_sub(1, Ordering::AcqRel);
+            return false;
         }
+        true
     }
 
     /// Drop everything queued or being rendered; the new generation.
@@ -387,8 +389,11 @@ impl VoiceBackend for BuiltinVoice {
     }
 
     fn speak(&mut self, text: &str, interrupt: bool) -> Result<(), SpeechError> {
-        self.engine.say(text, interrupt);
-        Ok(())
+        if self.engine.say(text, interrupt) {
+            Ok(())
+        } else {
+            Err(prismer::Error::SpeakFailure)
+        }
     }
 
     fn braille(&mut self, _text: &str) -> Result<(), SpeechError> {
