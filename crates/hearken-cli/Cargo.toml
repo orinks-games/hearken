@@ -23,9 +23,9 @@ hearken-replay.workspace = true
 # Signs a release's update manifest; no HTTP client of its own.
 hearken-update.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 ureq = { workspace = true, features = ["json"] }
 
 [dev-dependencies]
-tempfile.workspace = true
 # Writes a zip for the release's file index test.
 zip.workspace = true

@@ -844,7 +844,7 @@ pub fn run_distribute(options: &DistributeOptions) -> Result<(), String> {
     )?;
 
     if let Some(ipa) = &options.ipa {
-        ios_signing::upload(ipa)?;
+        ios_signing::upload(ipa, Some(&api))?;
     }
 
     let summary = distribute_build(
