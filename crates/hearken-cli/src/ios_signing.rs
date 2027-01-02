@@ -170,7 +170,7 @@ fn repair_pem(text: &str) -> String {
 /// A folder only this user can read, removed when dropped, holding the
 /// key as `AuthKey_<id>.p8`.
 struct KeyDir {
-    dir: PathBuf,
+    dir: tempfile::TempDir,
     key: PathBuf,
 }
 
@@ -191,34 +191,33 @@ impl KeyDir {
                     .into(),
             );
         };
-        let dir =
-            std::env::temp_dir().join(format!("hearken-asc-{}-{}", std::process::id(), now()));
-        // Private from the start: the folder and the key are never readable
-        // by another user, even for a moment.
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut folder = std::fs::DirBuilder::new();
+        Self::stage(key_id, &text, &std::env::temp_dir())
+    }
+
+    fn stage(key_id: &str, text: &str, parent: &Path) -> Result<Self, String> {
+        if key_id.is_empty() || !key_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err("Invalid ASC_KEY_ID.".into());
+        }
+        // Two live API clients may start in the same second. Each owns
+        // a fresh private directory, including on a partial write failure.
+        let mut folder = tempfile::Builder::new();
+        folder.prefix("hearken-asc-");
         let mut file = std::fs::OpenOptions::new();
         file.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-            folder.mode(0o700);
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            folder.permissions(std::fs::Permissions::from_mode(0o700));
             file.mode(0o600);
         }
-        folder.create(&dir).map_err(|e| e.to_string())?;
-        let key = dir.join(format!("AuthKey_{key_id}.p8"));
+        let dir = folder.tempdir_in(parent).map_err(|e| e.to_string())?;
+        let key = dir.path().join(format!("AuthKey_{key_id}.p8"));
         std::io::Write::write_all(
             &mut file.open(&key).map_err(|e| e.to_string())?,
-            repair_pem(&text).as_bytes(),
+            repair_pem(text).as_bytes(),
         )
         .map_err(|e| e.to_string())?;
         Ok(KeyDir { dir, key })
-    }
-}
-
-impl Drop for KeyDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -705,18 +704,23 @@ fn identity_serial(identity: &str, keychain: Option<&str>) -> Result<String, Str
 }
 
 /// Sends the `.ipa` to App Store Connect with Xcode's `altool`.
-pub fn upload(ipa: &Path) -> Result<(), String> {
-    let (key_id, issuer, keys) = credentials()?.ok_or(
-        "--upload needs an App Store Connect API key: set ASC_KEY_ID, ASC_ISSUER_ID and \
-         ASC_KEY_P8.",
-    )?;
+pub fn upload(ipa: &Path, existing: Option<&Api>) -> Result<(), String> {
+    // Reuse the key already staged and verified for distribution.
+    let owned;
+    let api = match existing {
+        Some(api) => api,
+        None => {
+            owned = Api::from_env()?.ok_or("--upload needs an App Store Connect API key.")?;
+            &owned
+        }
+    };
     println!("Uploading {}...", ipa.display());
     let status = Command::new("xcrun")
         .args(["altool", "--upload-app", "--type", "ios", "--file"])
         .arg(ipa)
-        .args(["--apiKey", &key_id, "--apiIssuer", &issuer])
+        .args(["--apiKey", &api.key_id, "--apiIssuer", &api.issuer])
         // Where altool looks for AuthKey_<id>.p8.
-        .env("API_PRIVATE_KEYS_DIR", &keys.dir)
+        .env("API_PRIVATE_KEYS_DIR", api.keys.dir.path())
         .status()
         .map_err(|e| format!("Could not run xcrun altool: {e}"))?;
     if status.success() {
@@ -731,6 +735,45 @@ pub fn upload(ipa: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_distribution_setups_keep_private_keys_separate() {
+        let root = tempfile::tempdir().unwrap();
+        let stage = || KeyDir::stage("ABC123", "first", root.path()).unwrap();
+        let first = stage();
+        let contents = std::fs::read(&first.key).unwrap();
+        let second = KeyDir::stage("ABC123", "second", root.path()).unwrap();
+        assert_ne!(first.key, second.key);
+        assert_eq!(std::fs::read(&first.key).unwrap(), contents);
+        assert_ne!(std::fs::read(&second.key).unwrap(), contents);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for (path, mode) in [(first.dir.path(), 0o700), (&first.key, 0o600)] {
+                assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, mode);
+            }
+        }
+        drop(second);
+        assert!(first.key.exists());
+        drop(first);
+        drop(stage());
+        assert_eq!(root.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn unsafe_ids_and_existing_files_are_left_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let other = root.path().join("AuthKey_ABC123.p8");
+        std::fs::write(&other, "unrelated").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other, root.path().join("hearken-asc-existing")).unwrap();
+        for id in ["", "../../ABC123", "a/b", r"a\b"] {
+            assert!(KeyDir::stage(id, "secret", root.path()).is_err());
+        }
+        assert!(KeyDir::stage("ABC123", "secret", &other).is_err());
+        drop(KeyDir::stage("ABC123", "secret", root.path()).unwrap());
+        assert_eq!(std::fs::read_to_string(other).unwrap(), "unrelated");
+    }
 
     #[test]
     fn der_signatures_become_fixed_width() {

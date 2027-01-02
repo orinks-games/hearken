@@ -254,7 +254,7 @@ pub fn release(project: &Project, options: &Options) -> Result<PathBuf, String> 
         );
     }
     if let Some((tf_note, tf_locale, tf_groups)) = tf_config {
-        crate::ios_signing::upload(&ipa)?;
+        crate::ios_signing::upload(&ipa, connect.as_ref())?;
         if let Some(api) = &connect {
             let short_version = store_version(&project.version);
             let summary = crate::testflight::distribute_build(
