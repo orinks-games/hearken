@@ -87,8 +87,9 @@ fn run(shared: &Arc<Shared>, mut out: Output) {
         }
         let lost = out.lost.load(Ordering::Acquire);
         // On macOS, polling the default device can crackle the running stream
-        // (tesselode/kira#38), so leave default-device tracking off there.
-        let default_changed = !cfg!(target_os = "macos")
+        // (tesselode/kira#38); on Linux, cpal's ALSA host uses the virtual
+        // `default` PCM alias, which PipeWire/PulseAudio reroute automatically.
+        let default_changed = !cfg!(any(target_os = "macos", target_os = "linux"))
             && out
                 .device_id
                 .as_deref()

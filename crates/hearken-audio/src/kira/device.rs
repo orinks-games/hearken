@@ -268,9 +268,13 @@ impl Watcher {
 
     /// Moves to a new default device when the system changes it. Kira skips
     /// this on macOS, where querying the device while playing crackles
-    /// (tesselode/kira#38); a disconnect there still reopens.
+    /// (tesselode/kira#38); a disconnect there still reopens. On Linux, cpal's
+    /// ALSA host uses the virtual `default` PCM alias and
+    /// `default_output_config()` calls `snd_pcm_open("default")` every check
+    /// interval, probing 23 formats twice per second while playing; PipeWire
+    /// and PulseAudio reroute `default` automatically on device changes.
     fn follow_default(&mut self) {
-        if cfg!(target_os = "macos") {
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
             return;
         }
         let Some(default) = cpal::default_host().default_output_device() else {
