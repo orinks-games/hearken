@@ -119,3 +119,68 @@ fn a_device_at_another_rate_is_followed() {
         "{ratio:.3} times as many samples, expected {expected:.3}"
     );
 }
+
+#[test]
+fn enumerating_options_while_screen_reader_is_active_does_not_open_output() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static OPENS: AtomicUsize = AtomicUsize::new(0);
+    fn lazy() -> Arc<BuiltinEngine> {
+        BuiltinEngine::lazy_offline(|| {
+            OPENS.fetch_add(1, Ordering::SeqCst);
+            true
+        })
+    }
+
+    let orca = FakeVoice::new("Orca", 100, VoiceFeatures::SPEAKING);
+    let reg = WithBuiltin::with_engine(Some(Box::new(FakeRegistry::new(vec![orca]))), lazy);
+    let mut s = Speech::with_registry(Box::new(reg), None);
+    assert_eq!(s.backend_name(), "Orca");
+
+    let options = s.event_backend_options();
+    assert!(options.iter().any(|name| name == BUILTIN_BACKEND));
+    assert_eq!(
+        OPENS.load(Ordering::SeqCst),
+        0,
+        "enumerating backends must not open a second audio stream"
+    );
+
+    let mut settings = SpeechSettings {
+        self_voicing: true,
+        ..SpeechSettings::default()
+    };
+    apply_speech_settings(&mut s, &mut settings);
+    assert_eq!(s.backend_name(), BUILTIN_BACKEND);
+    assert_eq!(OPENS.load(Ordering::SeqCst), 0);
+
+    s.say("Play.", true);
+    assert_eq!(
+        OPENS.load(Ordering::SeqCst),
+        1,
+        "first spoken line opens the output stream once"
+    );
+    s.say("Settings.", false);
+    assert_eq!(OPENS.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn failed_lazy_open_reports_speak_error_so_event_voice_falls_back() {
+    fn fail_open() -> Arc<BuiltinEngine> {
+        BuiltinEngine::lazy_offline(|| false)
+    }
+
+    let orca = FakeVoice::new("Orca", 100, VoiceFeatures::SPEAKING);
+    let reg = WithBuiltin::with_engine(
+        Some(Box::new(FakeRegistry::new(vec![orca.clone()]))),
+        fail_open,
+    );
+    let mut s = Speech::with_registry(Box::new(reg), None);
+    s.select_event_backend(Some(BUILTIN_BACKEND));
+
+    s.say_event("Brake check ahead.", true);
+    assert_eq!(
+        orca.spoken(),
+        vec![("Brake check ahead.".to_string(), false)],
+        "event speech must fall back to the main voice when lazy open fails"
+    );
+}

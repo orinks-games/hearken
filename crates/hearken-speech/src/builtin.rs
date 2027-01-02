@@ -115,31 +115,58 @@ struct Job {
     generation: u64,
 }
 
+enum OutputOpener {
+    Live,
+    Hook(fn() -> bool),
+}
+
+impl OutputOpener {
+    fn open(&self, shared: Arc<Shared>) -> bool {
+        match self {
+            Self::Live => output::open(shared),
+            Self::Hook(hook) => hook(),
+        }
+    }
+}
+
 /// One synth, one renderer thread and one output stream, shared by every
 /// handle the registry gives out.
+///
+/// The sound device and renderer thread open lazily on the first spoken line
+/// so enumerating backends (for example `event_backend_options` while a
+/// screen reader is active) never opens an unused output stream.
 pub struct BuiltinEngine {
     shared: Arc<Shared>,
-    jobs: mpsc::Sender<Job>,
+    jobs: Mutex<Option<mpsc::Sender<Job>>>,
+    started: OnceLock<bool>,
+    open_output: OutputOpener,
 }
 
 impl BuiltinEngine {
-    /// Open the default sound device and start the renderer. A machine with
-    /// no sound device yields an engine whose voice is never usable.
+    /// Prepare a live engine whose sound device opens on first speech. A
+    /// machine with no sound device marks the voice unusable on that first
+    /// attempt.
     pub fn start() -> Arc<BuiltinEngine> {
-        let shared = Arc::new(Shared::new(0, false));
-        let opened = output::open(Arc::clone(&shared));
-        let (jobs, rx) = mpsc::channel::<Job>();
-        if opened {
-            let worker = Arc::clone(&shared);
-            let spawned = std::thread::Builder::new()
-                .name("builtin-voice".into())
-                .spawn(move || render_loop(&worker, &rx));
-            if let Err(err) = spawned {
-                log::warn!("Built-in voice: no renderer thread: {err}");
-                shared.output_ok.store(false, Ordering::Release);
-            }
-        }
-        Arc::new(BuiltinEngine { shared, jobs })
+        let shared = Arc::new(Shared::new(0, true));
+        Arc::new(BuiltinEngine {
+            shared,
+            jobs: Mutex::new(None),
+            started: OnceLock::new(),
+            open_output: OutputOpener::Live,
+        })
+    }
+
+    /// Prepare a lazy offline engine whose `on_open` hook runs on the first
+    /// spoken line (for tests verifying lazy device opening).
+    #[doc(hidden)]
+    pub fn lazy_offline(on_open: fn() -> bool) -> Arc<BuiltinEngine> {
+        let shared = Arc::new(Shared::new(16_000, true));
+        Arc::new(BuiltinEngine {
+            shared,
+            jobs: Mutex::new(None),
+            started: OnceLock::new(),
+            open_output: OutputOpener::Hook(on_open),
+        })
     }
 
     /// An engine with no sound device that still renders, its samples
@@ -149,7 +176,42 @@ impl BuiltinEngine {
         let (jobs, rx) = mpsc::channel::<Job>();
         let worker = Arc::clone(&shared);
         std::thread::spawn(move || render_loop(&worker, &rx));
-        Arc::new(BuiltinEngine { shared, jobs })
+        let started = OnceLock::new();
+        let _ = started.set(true);
+        Arc::new(BuiltinEngine {
+            shared,
+            jobs: Mutex::new(Some(jobs)),
+            started,
+            open_output: OutputOpener::Hook(|| true),
+        })
+    }
+
+    fn ensure_started(&self) -> bool {
+        *self.started.get_or_init(|| {
+            let opened = self.open_output.open(Arc::clone(&self.shared));
+            if !opened {
+                self.shared.output_ok.store(false, Ordering::Release);
+                return false;
+            }
+            let (tx, rx) = mpsc::channel::<Job>();
+            let worker = Arc::clone(&self.shared);
+            match std::thread::Builder::new()
+                .name("builtin-voice".into())
+                .spawn(move || render_loop(&worker, &rx))
+            {
+                Ok(_) => {
+                    if let Ok(mut slot) = self.jobs.lock() {
+                        *slot = Some(tx);
+                    }
+                    true
+                }
+                Err(err) => {
+                    log::warn!("Built-in voice: no renderer thread: {err}");
+                    self.shared.output_ok.store(false, Ordering::Release);
+                    false
+                }
+            }
+        })
     }
 
     /// What the output thread does when it opens a device at `hz`: tests
@@ -180,23 +242,30 @@ impl BuiltinEngine {
         self.shared.output_ok.load(Ordering::Acquire)
     }
 
-    fn say(&self, text: &str, interrupt: bool) {
+    fn say(&self, text: &str, interrupt: bool) -> bool {
+        if !self.ensure_started() {
+            return false;
+        }
         let generation = if interrupt {
             self.cut()
         } else {
             self.shared.generation.load(Ordering::Acquire)
         };
         self.shared.pending.fetch_add(1, Ordering::AcqRel);
-        if self
-            .jobs
-            .send(Job {
-                text: text.to_string(),
-                generation,
+        let sent = self.jobs.lock().ok().and_then(|guard| {
+            guard.as_ref().map(|tx| {
+                tx.send(Job {
+                    text: text.to_string(),
+                    generation,
+                })
+                .is_ok()
             })
-            .is_err()
-        {
+        });
+        if sent != Some(true) {
             self.shared.pending.fetch_sub(1, Ordering::AcqRel);
+            return false;
         }
+        true
     }
 
     /// Drop everything queued or being rendered; the new generation.
@@ -320,8 +389,11 @@ impl VoiceBackend for BuiltinVoice {
     }
 
     fn speak(&mut self, text: &str, interrupt: bool) -> Result<(), SpeechError> {
-        self.engine.say(text, interrupt);
-        Ok(())
+        if self.engine.say(text, interrupt) {
+            Ok(())
+        } else {
+            Err(prismer::Error::SpeakFailure)
+        }
     }
 
     fn braille(&mut self, _text: &str) -> Result<(), SpeechError> {
